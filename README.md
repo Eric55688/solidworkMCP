@@ -1,8 +1,8 @@
 # SOLIDWORKS MCP 伺服器（VS Code 用）
 
-讓 Claude 或 VS Code Copilot 用一般中文指令操作 SOLIDWORKS（1.2.0 起也有不用 VS Code 的獨立操作介面，見「四之一」）：畫草圖、伸長、旋轉、除料、圓角、倒角、薄殼、鑽孔、陣列、鏡射、改尺寸、存檔或匯出 STEP/STL。
+讓 Claude 或 VS Code Copilot 用一般中文指令操作 SOLIDWORKS（1.2.0 起也有不用 VS Code 的獨立操作介面，見「三之一」）：畫草圖、伸長、旋轉、除料、圓角、倒角、薄殼、鑽孔、陣列、鏡射、改尺寸、存檔或匯出 STEP/STL。
 
-目前版本：**1.2.0**（看版本：叫 AI「檢查更新」，或執行 `update.bat`）
+目前版本：**1.2.1**（看版本：叫 AI「檢查更新」，或執行 `update.bat`）
 
 > ⚠️ 這份程式（包含 1.1.0 新增的旋轉、倒角、薄殼、鑽孔、陣列、鏡射等功能）是在沒有 SOLIDWORKS 的環境寫的，**還沒在真的 SOLIDWORKS 上測試過**。工具清單和 MCP 連線都檢查過了，但 COM 呼叫要等你第一次實際跑起來才知道。遇到錯誤時，請把錯誤訊息貼回來，我再幫你修。
 
@@ -38,25 +38,18 @@ claude mcp add solidworks --scope user -- "$PWD\.venv\Scripts\python.exe" "$PWD\
 
 資料夾裡已經有 `.vscode/mcp.json`。用 VS Code **開啟 `solidworks-mcp` 資料夾**，打開 `mcp.json` 後點上方的 **Start**，接著在 Copilot Chat 切換到 **Agent** 模式，就能看到 solidworks 的工具。
 
-## 四之一、獨立操作介面（不用 VS Code）
+## 三之一、獨立操作介面（不用 VS Code）
 
 雙擊 **`ui.bat`**，瀏覽器會打開 `http://127.0.0.1:8765`，畫面分三欄：
 
 - **左：特徵樹與尺寸**。尺寸數字**點兩下**就能直接改，按 Enter 套用並重建。
 - **中：模型畫面**。「SOLIDWORKS 畫面」是 SOLIDWORKS 視窗目前的截圖，每次操作後、以及每 4 秒自動更新（在 SOLIDWORKS 或 VS Code 裡改模型，這邊也會跟著變）；上方按鈕可切換等角/前/上/右視角。「3D 預覽」會匯出 STL，可以用滑鼠旋轉、縮放（第一次要連網下載 three.js）。
 - **右：下指令**。
-  - 「AI 指令」：直接用中文講，例如「把四條垂直邊做 R5 圓角」，會顯示 AI 呼叫了哪些工具和結果。
+  - 「AI 指令」：跟在 VS Code 裡一樣直接用中文講，例如「把四條垂直邊做 R5 圓角」，會顯示 Claude 呼叫了哪些工具和結果，畫面跟著更新。執行中可以按「■ 停止」。
   - 「工具表單」：不用 AI，選一個工具、填參數、按執行。
 - 上方按鈕：連線、新零件、開啟、存檔/匯出、復原、重建、設定。
 
-**AI 指令要先在「⚙ 設定」選一種：**
-
-| 選項 | 需要什麼 | 費用 |
-|---|---|---|
-| 電腦上的 Claude Code | 已安裝並登入 Claude Code（`claude` 指令） | 用你原本的 Claude 方案，不用金鑰 |
-| Anthropic API 金鑰 | 到 [console.anthropic.com](https://console.anthropic.com) 建立 API 金鑰貼進設定 | 依用量計費 |
-
-金鑰只存在這台電腦的 `ui_config.json`（不會上傳、更新時也不會被覆蓋）。兩種都沒有也能用「工具表單」操作。
+**AI 指令用的是你電腦上已登入的 Claude Code**（跟 VS Code 擴充功能同一個 `claude`），用你原本的 Claude 方案，**不需要 API 金鑰**。只要在終端機輸入 `claude` 能正常開啟就可以。如果你只裝了 VS Code 的 Claude Code 擴充功能、終端機找不到 `claude`，請依 [Claude Code 安裝說明](https://code.claude.com/docs/en/setup) 安裝命令列版本並登入一次。「⚙ 設定」可以選模型（預設 / Opus / Sonnet）。「新對話」會讓 Claude 忘記之前的對話，模型不會被改動。
 
 介面和 VS Code 的 MCP 用的是同一套工具，可以同時開，操作的是同一個 SOLIDWORKS 視窗。介面只開在本機 (127.0.0.1)，其他電腦連不到。
 

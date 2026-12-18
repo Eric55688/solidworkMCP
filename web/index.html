@@ -175,6 +175,7 @@
       <div class="row">
         <span class="hint" id="hint"></span>
         <button id="bReset" title="清除 AI 的對話記憶，模型不會被改動">新對話</button>
+        <button id="bStop" hidden>■ 停止</button>
         <button class="primary" id="bSend">送出</button>
       </div>
     </div>
@@ -184,29 +185,12 @@
 <dialog id="dlgSettings">
   <h3>設定</h3>
   <div class="f">
-    <label>AI 指令使用</label>
-    <select id="sBackend">
-      <option value="auto">自動（有金鑰用 API，否則用 Claude Code）</option>
-      <option value="api">Anthropic API 金鑰</option>
-      <option value="claude_code">電腦上的 Claude Code（不用金鑰）</option>
-      <option value="none">不用 AI（只用工具表單）</option>
-    </select>
+    <label>AI 指令由電腦上的 Claude Code 處理（跟 VS Code 裡一樣，不需要 API 金鑰）</label>
+    <div class="note" id="sCliNote"></div>
   </div>
   <div class="f">
-    <label>Anthropic API 金鑰</label>
-    <input type="password" id="sKey" placeholder="sk-ant-…（留空 = 不變）" autocomplete="off">
-    <div class="note" id="sKeyNote"></div>
-  </div>
-  <div class="f">
-    <label>模型（API 金鑰模式）</label>
+    <label>模型</label>
     <select id="sModel"></select>
-  </div>
-  <div class="f">
-    <label>思考深度（越高越仔細，也越慢、越貴）</label>
-    <select id="sEffort">
-      <option value="low">低</option><option value="medium">中（預設）</option>
-      <option value="high">高</option><option value="xhigh">很高</option>
-    </select>
   </div>
   <div class="f">
     <label>程式版本</label>
@@ -216,9 +200,7 @@
       <button id="bDoUpd" hidden>立即更新</button>
     </div>
   </div>
-  <div class="note">金鑰只存在這台電腦的 <code>ui_config.json</code>，不會上傳到 GitHub。</div>
   <div class="actions">
-    <button id="bClearKey">刪除金鑰</button>
     <button id="bCancel">取消</button>
     <button class="primary" id="bSaveCfg">儲存</button>
   </div>
@@ -259,6 +241,7 @@ function setBusy(b) {
   busy = b || "";
   $("#busy").textContent = busy;
   $("#busy").classList.toggle("on", !!busy && !busy.startsWith("⚠"));
+  $("#bStop").hidden = busy !== "AI 處理中…";
   for (const id of ["#bSend", "#bRunTool", "#bConnect", "#bNew", "#bOpen", "#bSave", "#bUndo", "#bRebuild"])
     $(id).disabled = !!busy;
 }
@@ -428,6 +411,7 @@ $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
 });
 $("#bReset").onclick = () => api("/api/chat/reset", {});
+$("#bStop").onclick = () => api("/api/stop", {});
 $("#bConnect").onclick = () => runTool("connect");
 $("#bNew").onclick = () => runTool("new_part");
 $("#bUndo").onclick = () => runTool("undo", { steps: 1 });
@@ -527,29 +511,25 @@ $("#bRunTool").onclick = () => {
 
 // ---------------- 設定 ----------------
 function renderAiBadge() {
-  const m = { api: "AI：API（" + INFO.model + "）", claude_code: "AI：Claude Code", none: "AI：未設定" }[INFO.backend];
-  $("#aiBadge").textContent = m;
-  $("#hint").textContent = INFO.backend === "none" ? "尚未設定 AI，請按「⚙ 設定」，或改用「工具表單」" : "";
+  $("#aiBadge").textContent = INFO.has_claude_cli ? "AI：Claude Code" : "AI：找不到 Claude Code";
+  $("#hint").textContent = INFO.has_claude_cli ? "" : "沒有偵測到 Claude Code，請先安裝並登入；也可以改用「工具表單」";
 }
 $("#bSettings").onclick = () => {
-  $("#sBackend").value = INFO.backend_setting || "auto";
-  $("#sModel").innerHTML = INFO.models.map((m) => `<option>${m}</option>`).join("");
-  $("#sModel").value = INFO.model;
-  $("#sEffort").value = INFO.effort || "medium";
-  $("#sKey").value = "";
-  $("#sKeyNote").textContent = (INFO.has_key ? (INFO.key_from_env ? "目前使用環境變數 ANTHROPIC_API_KEY。" : "已儲存金鑰。") : "尚未設定金鑰。")
-    + (INFO.has_claude_cli ? " 偵測到 Claude Code。" : " 沒有偵測到 Claude Code（claude 指令）。")
-    + " 金鑰在 console.anthropic.com 的 API Keys 建立，依用量計費。";
+  $("#sModel").innerHTML = "";
+  for (const [v, label] of INFO.models) {
+    const o = document.createElement("option"); o.value = v; o.textContent = label; $("#sModel").appendChild(o);
+  }
+  $("#sModel").value = INFO.model || "";
+  $("#sCliNote").textContent = INFO.has_claude_cli
+    ? "已偵測到 claude 指令。"
+    : "沒有偵測到 claude 指令：請先安裝 Claude Code 並登入（終端機輸入 claude 能開啟就可以），再重新開 ui.bat。";
   $("#sVersion").textContent = "v" + INFO.version;
   $("#bDoUpd").hidden = true;
   $("#dlgSettings").showModal();
 };
 $("#bCancel").onclick = () => $("#dlgSettings").close();
-$("#bClearKey").onclick = async () => { await api("/api/config", { api_key: "" }); await loadInfo(); $("#dlgSettings").close(); };
 $("#bSaveCfg").onclick = async () => {
-  const body = { backend: $("#sBackend").value, model: $("#sModel").value, effort: $("#sEffort").value };
-  if ($("#sKey").value.trim()) body.api_key = $("#sKey").value.trim();
-  await api("/api/config", body);
+  await api("/api/config", { model: $("#sModel").value });
   await loadInfo();
   $("#dlgSettings").close();
 };

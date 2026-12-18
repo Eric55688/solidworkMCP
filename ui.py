@@ -10,9 +10,8 @@ SOLIDWORKS 操作介面（本機網頁）
 所有 SOLIDWORKS 操作都直接呼叫 server.py 裡同一套工具函式，所以 VS Code 的 MCP 和這個介面
 功能完全一樣；兩邊也可以同時開，操作的都是同一個 SOLIDWORKS 視窗。
 
-AI 指令有兩種來源（在「設定」切換）：
-  - Anthropic API 金鑰：直接呼叫 Claude API（需要 console.anthropic.com 的 API 金鑰，依用量計費）
-  - Claude Code：用你電腦上已登入的 claude 指令（不用金鑰，用你原本的 Claude 方案）
+AI 指令是交給你電腦上已登入的 Claude Code（claude 指令）處理，跟在 VS Code 裡下指令一樣，
+用你原本的 Claude 方案，不需要 API 金鑰。
 """
 
 from __future__ import annotations
@@ -40,19 +39,12 @@ import updater
 
 HERE = Path(__file__).resolve().parent
 WEB = HERE / "web"
-CONFIG_PATH = HERE / "ui_config.json"  # 存 API 金鑰等設定，不會上傳 GitHub、更新時也不會被覆蓋
+CONFIG_PATH = HERE / "ui_config.json"  # 介面設定（模型選擇），不會上傳 GitHub、更新時也不會被覆蓋
 TMP = Path(tempfile.gettempdir()) / "solidworks-mcp-ui"
 TMP.mkdir(exist_ok=True)
 
-DEFAULT_CONFIG = {
-    "backend": "auto",  # auto / api / claude_code / none
-    "api_key": "",
-    "model": "claude-opus-5-5",
-    "effort": "medium",
-}
-MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-AI_HIDDEN_TOOLS = {"update_server"}  # 更新要使用者自己按按鈕，不讓 AI 自己呼叫
-MAX_AI_STEPS = 40
+DEFAULT_CONFIG = {"model": ""}  # 空字串 = 用 Claude Code 自己的預設模型
+MODELS = [["", "Claude Code 預設"], ["opus", "Opus（最聰明）"], ["sonnet", "Sonnet（較快）"]]
 
 # swStandardViews_e
 VIEWS = {"front": 1, "back": 2, "left": 3, "right": 4, "top": 5, "bottom": 6, "iso": 7}
@@ -88,23 +80,9 @@ def save_config(cfg: dict[str, Any]) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def api_key(cfg: dict[str, Any]) -> str:
-    return cfg.get("api_key") or os.environ.get("ANTHROPIC_API_KEY", "")
-
-
 def claude_cli() -> str | None:
     return shutil.which("claude")
 
-
-def resolve_backend(cfg: dict[str, Any]) -> str:
-    b = cfg.get("backend", "auto")
-    if b != "auto":
-        return b
-    if api_key(cfg):
-        return "api"
-    if claude_cli():
-        return "claude_code"
-    return "none"
 
 
 # ==========================================================================
@@ -296,101 +274,17 @@ def safe_state() -> dict[str, Any]:
 
 
 # ==========================================================================
-# AI：Anthropic API
+# AI 指令共用
 # ==========================================================================
 
 SYSTEM_PROMPT = (
-    "你是 SOLIDWORKS 建模助手，透過工具直接操作使用者電腦上的 SOLIDWORKS。"
+    "你是 SOLIDWORKS 建模助手，透過 solidworks MCP 工具直接操作使用者電腦上的 SOLIDWORKS。"
     "使用者用中文描述要做的零件或修改，你用工具完成，最後用繁體中文簡短說明做了什麼、結果如何。\n"
     "規則：長度一律 mm，角度用度。不確定目前模型狀態時，先呼叫 get_model_info（特徵、尺寸、包絡範圍），"
     "選邊前可以先 list_edges。工具回傳「錯誤 / Error」時，先想原因（方向、選面點、草圖是否封閉）再修正重試，"
     "不要一直重複同一個呼叫；真的做不到就說明原因。不要呼叫 save_part 覆蓋使用者的檔案，除非使用者要求存檔。\n\n"
     "工具使用說明：\n" + (getattr(server.mcp, "instructions", None) or "")
 )
-
-
-class ApiChat:
-    def __init__(self) -> None:
-        self.messages: list[Any] = []
-
-    def reset(self) -> None:
-        self.messages = []
-
-    def run(self, text: str, cfg: dict[str, Any]) -> None:
-        try:
-            import anthropic
-        except ImportError:
-            LOG.add("error", "還沒安裝 anthropic 套件：請雙擊 update.bat（或 setup.bat）重新安裝套件。")
-            return
-        client = anthropic.Anthropic(api_key=api_key(cfg))
-        tools = [
-            {"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]}
-            for t in TOOLS if t["name"] not in AI_HIDDEN_TOOLS
-        ]
-        tools[-1]["cache_control"] = {"type": "ephemeral"}  # 工具說明很長，快取起來省錢
-        self.messages.append({"role": "user", "content": text})
-        model = cfg.get("model") or DEFAULT_CONFIG["model"]
-        for _ in range(MAX_AI_STEPS):
-            kwargs = dict(
-                model=model,
-                max_tokens=16000,
-                system=SYSTEM_PROMPT,
-                tools=tools,
-                messages=self.messages,
-                output_config={"effort": cfg.get("effort") or "medium"},
-            )
-            try:
-                resp = self._create(client, kwargs, fallback=not model.startswith("claude-haiku"))
-            except anthropic.AuthenticationError:
-                LOG.add("error", "API 金鑰無效，請到「設定」重新輸入。")
-                self.messages.pop()
-                return
-            except anthropic.RateLimitError:
-                LOG.add("error", "API 使用量超過限制，請稍後再試。")
-                return
-            except anthropic.APIStatusError as e:
-                LOG.add("error", f"API 錯誤 {e.status_code}：{e.message}")
-                return
-            except anthropic.APIConnectionError as e:
-                LOG.add("error", f"連不到 Anthropic API：{e}")
-                return
-            self.messages.append({"role": "assistant", "content": resp.content})
-            for block in resp.content:
-                if block.type == "text" and block.text.strip():
-                    LOG.add("assistant", block.text)
-            if resp.stop_reason == "refusal":
-                LOG.add("error", "Claude 拒絕了這個要求。")
-                return
-            if resp.stop_reason == "max_tokens":
-                LOG.add("error", "回應太長被截斷了，請把指令拆小一點再試。")
-                return
-            if resp.stop_reason == "pause_turn":
-                continue
-            uses = [b for b in resp.content if b.type == "tool_use"]
-            if not uses:
-                return
-            results = []
-            for u in uses:
-                args = u.input if isinstance(u.input, dict) else {}
-                LOG.add("tool", f"{u.name}({_fmt_args(args)})", tool=u.name)
-                out = call_tool(u.name, args)
-                is_err = out.startswith("錯誤")
-                LOG.add("error" if is_err else "result", out)
-                results.append({"type": "tool_result", "tool_use_id": u.id, "content": out, "is_error": is_err})
-            self.messages.append({"role": "user", "content": results})
-        LOG.add("error", f"已經連續呼叫 {MAX_AI_STEPS} 輪工具，先停下來。可以說「繼續」讓它接著做。")
-
-    @staticmethod
-    def _create(client: Any, kwargs: dict[str, Any], fallback: bool) -> Any:
-        # 被安全機制拒絕時，自動改用其他模型接手（新版 SDK 才支援，舊版就用一般呼叫）
-        if not fallback:
-            return client.messages.create(**kwargs)
-        try:
-            return client.beta.messages.create(
-                betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs
-            )
-        except TypeError:
-            return client.messages.create(**kwargs)
 
 
 def _fmt_args(args: dict[str, Any]) -> str:
@@ -406,14 +300,28 @@ def _fmt_args(args: dict[str, Any]) -> str:
 class ClaudeCodeChat:
     def __init__(self) -> None:
         self.session_id: str | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.stopped = False
 
     def reset(self) -> None:
         self.session_id = None
 
+    def stop(self) -> bool:
+        p = self.proc
+        if p is None or p.poll() is not None:
+            return False
+        self.stopped = True
+        if os.name == "nt":  # 連同 Claude Code 開的子程序一起結束
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True)
+        else:
+            p.kill()
+        return True
+
     def run(self, text: str, cfg: dict[str, Any]) -> None:
         exe = claude_cli()
         if not exe:
-            LOG.add("error", "找不到 claude 指令。請先安裝 Claude Code，或到「設定」改用 API 金鑰。")
+            LOG.add("error", "找不到 claude 指令。請先安裝 Claude Code 並登入（跟 VS Code 用的是同一個），"
+                             "裝好後重新開 ui.bat。不用 AI 也可以在「工具表單」直接操作。")
             return
         mcp_cfg = TMP / "mcp_config.json"
         mcp_cfg.write_text(json.dumps({"mcpServers": {"solidworks": {
@@ -423,13 +331,17 @@ class ClaudeCodeChat:
             exe, "-p", "--output-format", "stream-json", "--verbose",
             "--mcp-config", str(mcp_cfg), "--strict-mcp-config",
             "--allowedTools", "mcp__solidworks",
+            "--disallowedTools", "mcp__solidworks__update_server",  # 更新要使用者自己按按鈕
         ]
+        if cfg.get("model"):
+            cmd += ["--model", cfg["model"]]
         if self.session_id:
             cmd += ["--resume", self.session_id]
         else:  # 第一輪把規則放在訊息前面（不用命令列參數，避免 Windows 引號/換行問題）
             text = f"<instructions>\n{SYSTEM_PROMPT}\n</instructions>\n\n{text}"
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
-        proc = subprocess.Popen(
+        self.stopped = False
+        self.proc = proc = subprocess.Popen(
             cmd, cwd=str(HERE), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -446,7 +358,10 @@ class ClaudeCodeChat:
                 continue
             self._handle(ev)
         proc.wait()
-        if proc.returncode:
+        self.proc = None
+        if self.stopped:
+            LOG.add("info", "已停止。")
+        elif proc.returncode:
             err = proc.stderr.read().decode("utf-8", "replace").strip()
             LOG.add("error", f"Claude Code 結束碼 {proc.returncode}：{err[-1500:] or '(沒有訊息)'}")
         LOG.changed()
@@ -475,7 +390,6 @@ class ClaudeCodeChat:
             LOG.add("error", str(ev.get("result") or ev.get("subtype")))
 
 
-API_CHAT = ApiChat()
 CC_CHAT = ClaudeCodeChat()
 
 
@@ -500,18 +414,7 @@ def run_job(label: str, fn: Any, *args: Any) -> bool:
 
 
 def chat(text: str) -> None:
-    cfg = load_config()
-    backend = resolve_backend(cfg)
-    if backend == "api":
-        if not api_key(cfg):
-            LOG.add("error", "還沒設定 API 金鑰，請按右上角「設定」。")
-            return
-        API_CHAT.run(text, cfg)
-    elif backend == "claude_code":
-        CC_CHAT.run(text, cfg)
-    else:
-        LOG.add("error", "還沒設定 AI：請按「設定」輸入 Anthropic API 金鑰，或安裝 Claude Code。"
-                         "不用 AI 也可以在「工具表單」直接填參數操作。")
+    CC_CHAT.run(text, load_config())
 
 
 def direct_tool(name: str, args: dict[str, Any]) -> None:
@@ -567,14 +470,9 @@ class Handler(BaseHTTPRequestHandler):
                 cfg = load_config()
                 return self._json({
                     "version": server.VERSION,
-                    "backend": resolve_backend(cfg),
-                    "backend_setting": cfg.get("backend"),
-                    "has_key": bool(api_key(cfg)),
-                    "key_from_env": not cfg.get("api_key") and bool(os.environ.get("ANTHROPIC_API_KEY")),
                     "has_claude_cli": bool(claude_cli()),
-                    "model": cfg.get("model"),
+                    "model": cfg.get("model", ""),
                     "models": MODELS,
-                    "effort": cfg.get("effort"),
                     "tools": TOOLS,
                 })
             if url.path == "/api/events":
@@ -618,10 +516,11 @@ class Handler(BaseHTTPRequestHandler):
             ok = run_job("AI 處理中…", chat, text)
             return self._json({"ok": ok, "error": None if ok else "上一個指令還在執行，請稍候"})
         if url.path == "/api/chat/reset":
-            API_CHAT.reset()
             CC_CHAT.reset()
             LOG.add("info", "已開始新對話（AI 不會記得之前講過的話，但模型本身不變）")
             return self._json({"ok": True})
+        if url.path == "/api/stop":
+            return self._json({"ok": CC_CHAT.stop()})
         if url.path == "/api/tool":
             name = body.get("name", "")
             if name not in TOOL_NAMES:
@@ -639,11 +538,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": True})
         if url.path == "/api/config":
             cfg = load_config()
-            for k in ("backend", "model", "effort"):
-                if k in body and body[k]:
-                    cfg[k] = body[k]
-            if "api_key" in body and body["api_key"] is not None:
-                cfg["api_key"] = body["api_key"].strip()
+            if "model" in body and body["model"] in [m[0] for m in MODELS]:
+                cfg["model"] = body["model"]
             save_config(cfg)
             return self._json({"ok": True})
         if url.path == "/api/update":
@@ -678,6 +574,8 @@ def main() -> int:
     print(f"SOLIDWORKS 操作介面 v{server.VERSION}：{url}")
     print("關掉這個視窗就會停止介面。")
     LOG.add("info", f"介面已啟動（v{server.VERSION}）。可以在右邊用中文下指令，或切到「工具表單」直接操作。")
+    if not claude_cli():
+        LOG.add("error", "找不到 claude 指令（Claude Code）。AI 指令需要先安裝並登入 Claude Code；工具表單不受影響。")
     if not args.no_browser:
         threading.Timer(0.8, webbrowser.open, (url,)).start()
     try:
