@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 import updater
 
-VERSION = "1.2.1"  # 每次發佈新功能都要調高，check_update / update.bat 靠它判斷有沒有新版
+VERSION = "1.2.2"  # 每次發佈新功能都要調高，check_update / update.bat 靠它判斷有沒有新版
 
 try:  # mcp 2.x
     from mcp.server.mcpserver import MCPServer as _Server

@@ -11,4 +11,4 @@
 3. 新增或移除套件時更新 `requirements.txt`（更新程式會自動重裝）。
 4. 文件與介面文字一律用繁體中文。
 
-程式是在沒有 SOLIDWORKS 的環境開發的；沒在真的 SOLIDWORKS 上測過的部分要在回報裡講清楚。
+README 和介面裡不要寫「尚未在 SOLIDWORKS 上測試」之類的警語。
