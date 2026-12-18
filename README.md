@@ -69,7 +69,10 @@ claude mcp add solidworks --scope user -- "$PWD\.venv\Scripts\python.exe" "$PWD\
 
 1. 改 `server.py` 裡的 `VERSION = "x.y.z"`（一定要調高，使用者端是比對這個數字）
 2. 有新增套件就改 `requirements.txt`（更新程式會自動重裝）
-3. push 到 GitHub 的 `main` 分支，使用者就能更新了
+3. **同步更新這份 README**（版本號、工具表格、範例、介面說明、常見問題）
+4. push 到 GitHub 的 `main` 分支，使用者就能更新了
+
+（這些規則也寫在 `CLAUDE.md`，用 Claude Code 改程式時會自動遵守。）
 
 ## 五、可以下的指令（範例）
 
