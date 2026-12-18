@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOLIDWORKS 操作介面</title>
+<style>
+  :root {
+    --bg: #f4f5f7; --panel: #fff; --line: #dfe2e6; --text: #1d2329; --muted: #6b7480;
+    --accent: #c8102e; --accent-soft: #fbe9ec; --ok: #1f7a3d; --err: #b42318; --tool: #3557a8;
+    font-family: "Microsoft JhengHei UI", "Microsoft JhengHei", "Segoe UI", system-ui, sans-serif;
+    font-size: 14px; color: var(--text);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); height: 100vh; display: flex; flex-direction: column; }
+  button, select, input, textarea { font: inherit; }
+  button {
+    border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 5px 10px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: #aab1ba; background: #fafbfc; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { background: #a50d26; }
+  input[type=text], input[type=number], input[type=password], textarea, select {
+    border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; background: #fff; width: 100%;
+  }
+  header {
+    display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--panel);
+    border-bottom: 1px solid var(--line); flex-wrap: wrap;
+  }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; white-space: nowrap; }
+  header .doc { color: var(--muted); margin-right: auto; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  header .doc b { color: var(--text); }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #aaa; margin-right: 4px; }
+  .dot.on { background: var(--ok); }
+  main { flex: 1; display: grid; grid-template-columns: 260px 1fr 400px; gap: 8px; padding: 8px; min-height: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; display: flex; flex-direction: column; min-height: 0; }
+  .panel > h2 { font-size: 13px; margin: 0; padding: 8px 10px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 6px; }
+  .panel > h2 .grow { flex: 1; }
+  .scroll { overflow: auto; flex: 1; min-height: 0; }
+
+  /* 特徵樹 */
+  #tree { padding: 4px 0; }
+  .feat { padding: 3px 10px; }
+  .feat .fname { display: flex; gap: 6px; align-items: baseline; }
+  .feat .ftype { color: var(--muted); font-size: 11px; }
+  .feat.sup .fname > span:first-child { color: var(--muted); text-decoration: line-through; }
+  .dim { display: flex; gap: 6px; align-items: center; padding: 1px 0 1px 18px; font-size: 12px; color: var(--muted); }
+  .dim .v { color: var(--tool); cursor: pointer; border-bottom: 1px dashed transparent; }
+  .dim .v:hover { border-bottom-color: var(--tool); }
+  .dim input { width: 80px; padding: 1px 4px; }
+  .box { padding: 8px 10px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
+  .empty { padding: 16px 10px; color: var(--muted); }
+
+  /* 預覽 */
+  .tabs { display: flex; gap: 2px; }
+  .tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 4px 8px; }
+  .tabs button.on { border-bottom-color: var(--accent); font-weight: bold; }
+  #viewbar { display: flex; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; align-items: center; }
+  #viewbar label { margin-left: auto; color: var(--muted); display: flex; gap: 4px; align-items: center; }
+  #stage { flex: 1; position: relative; min-height: 0; background: #e9ecef; }
+  #shot, #three { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #shot { object-fit: contain; }
+  #stageMsg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); text-align: center; padding: 20px; pointer-events: none; }
+  .stamp { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: var(--muted); background: #fffc; padding: 1px 6px; border-radius: 4px; }
+
+  /* 右側 */
+  #log { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .msg { padding: 6px 9px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; line-height: 1.45; }
+  .msg.user { background: var(--accent-soft); align-self: flex-end; max-width: 90%; }
+  .msg.assistant { background: #f1f3f5; }
+  .msg.tool { font-family: Consolas, monospace; font-size: 12px; color: var(--tool); padding: 2px 9px; }
+  .msg.tool::before { content: "⚙ "; }
+  .msg.result { font-family: Consolas, monospace; font-size: 12px; color: var(--ok); padding: 2px 9px; border-left: 2px solid #cfe7d6; }
+  .msg.error { font-size: 12px; color: var(--err); background: #fdf0ef; }
+  .msg.info { font-size: 12px; color: var(--muted); text-align: center; }
+  #busy { font-size: 12px; color: var(--muted); padding: 4px 10px; min-height: 22px; }
+  #busy.on::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; vertical-align: -1px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .composer { border-top: 1px solid var(--line); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .composer textarea { resize: vertical; min-height: 60px; }
+  .composer .row { display: flex; gap: 6px; align-items: center; }
+  .composer .row .hint { color: var(--muted); font-size: 12px; margin-right: auto; }
+  .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chips button { font-size: 12px; padding: 2px 8px; border-radius: 12px; }
+
+  #formPane { padding: 10px; display: none; flex-direction: column; gap: 8px; }
+  #toolDesc { white-space: pre-wrap; color: var(--muted); font-size: 12px; background: #f8f9fa; border-radius: 6px; padding: 6px 8px; max-height: 180px; overflow: auto; }
+  .field label { display: block; font-size: 12px; margin-bottom: 2px; }
+  .field label .req { color: var(--accent); }
+  .field label .ty { color: var(--muted); font-weight: normal; }
+  .field textarea { font-family: Consolas, monospace; font-size: 12px; min-height: 48px; }
+
+  dialog { border: 1px solid var(--line); border-radius: 10px; padding: 16px; width: 460px; }
+  dialog h3 { margin-top: 0; }
+  dialog .f { margin-bottom: 10px; }
+  dialog .f label { display: block; font-size: 12px; margin-bottom: 3px; }
+  dialog .note { font-size: 12px; color: var(--muted); }
+  dialog .actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 12px; }
+  @media (max-width: 1100px) { main { grid-template-columns: 1fr; grid-auto-rows: minmax(300px, auto); } }
+</style>
+<script type="importmap">
+  { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  } }
+</script>
+</head>
+<body>
+<header>
+  <h1>SOLIDWORKS 操作介面</h1>
+  <span class="doc"><span class="dot" id="connDot"></span><span id="docInfo">尚未連線</span></span>
+  <button id="bConnect" title="連線或啟動 SOLIDWORKS">連線</button>
+  <button id="bNew">新零件</button>
+  <button id="bOpen">開啟…</button>
+  <button id="bSave">存檔…</button>
+  <button id="bUndo" title="復原上一步">↶ 復原</button>
+  <button id="bRebuild" title="重建並縮放到等角視圖">重建</button>
+  <button id="bSettings">⚙ 設定</button>
+</header>
+
+<main>
+  <!-- 左：特徵樹 -->
+  <section class="panel">
+    <h2><span class="grow">特徵樹與尺寸</span><button id="bTree" title="重新整理">↻</button></h2>
+    <div class="scroll" id="tree"><div class="empty">尚未開啟文件</div></div>
+    <div class="box" id="box"></div>
+  </section>
+
+  <!-- 中：預覽 -->
+  <section class="panel">
+    <h2>
+      <div class="tabs grow">
+        <button class="on" data-stage="shot">SOLIDWORKS 畫面</button>
+        <button data-stage="three">3D 預覽（可旋轉）</button>
+      </div>
+    </h2>
+    <div id="viewbar">
+      <button data-view="iso">等角</button>
+      <button data-view="front">前</button>
+      <button data-view="top">上</button>
+      <button data-view="right">右</button>
+      <button data-view="fit">縮放到適合</button>
+      <button id="bRefresh">↻ 更新畫面</button>
+      <label><input type="checkbox" id="auto" checked> 自動更新</label>
+    </div>
+    <div id="stage">
+      <img id="shot" alt="">
+      <div id="three" hidden></div>
+      <div id="stageMsg">連線 SOLIDWORKS 並開啟零件後，這裡會顯示目前的模型畫面</div>
+      <span class="stamp" id="stamp" hidden></span>
+    </div>
+  </section>
+
+  <!-- 右：指令 -->
+  <section class="panel">
+    <h2>
+      <div class="tabs grow">
+        <button class="on" data-pane="chat">AI 指令</button>
+        <button data-pane="form">工具表單</button>
+      </div>
+      <span id="aiBadge" style="font-size:11px;color:var(--muted);font-weight:normal"></span>
+    </h2>
+    <div class="scroll" id="chatPane"><div id="log"></div></div>
+    <div id="formPane" class="scroll">
+      <select id="toolSel"></select>
+      <div id="toolDesc"></div>
+      <div id="fields"></div>
+      <button class="primary" id="bRunTool">執行</button>
+    </div>
+    <div id="busy"></div>
+    <div class="composer" id="composer">
+      <div class="chips" id="chips"></div>
+      <textarea id="input" placeholder="例如：建一個新零件，在前基準面畫 100×60 的矩形，伸長 20mm（Enter 送出，Shift+Enter 換行）"></textarea>
+      <div class="row">
+        <span class="hint" id="hint"></span>
+        <button id="bReset" title="清除 AI 的對話記憶，模型不會被改動">新對話</button>
+        <button class="primary" id="bSend">送出</button>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="dlgSettings">
+  <h3>設定</h3>
+  <div class="f">
+    <label>AI 指令使用</label>
+    <select id="sBackend">
+      <option value="auto">自動（有金鑰用 API，否則用 Claude Code）</option>
+      <option value="api">Anthropic API 金鑰</option>
+      <option value="claude_code">電腦上的 Claude Code（不用金鑰）</option>
+      <option value="none">不用 AI（只用工具表單）</option>
+    </select>
+  </div>
+  <div class="f">
+    <label>Anthropic API 金鑰</label>
+    <input type="password" id="sKey" placeholder="sk-ant-…（留空 = 不變）" autocomplete="off">
+    <div class="note" id="sKeyNote"></div>
+  </div>
+  <div class="f">
+    <label>模型（API 金鑰模式）</label>
+    <select id="sModel"></select>
+  </div>
+  <div class="f">
+    <label>思考深度（越高越仔細，也越慢、越貴）</label>
+    <select id="sEffort">
+      <option value="low">低</option><option value="medium">中（預設）</option>
+      <option value="high">高</option><option value="xhigh">很高</option>
+    </select>
+  </div>
+  <div class="f">
+    <label>程式版本</label>
+    <div class="row" style="display:flex;gap:6px;align-items:center">
+      <span id="sVersion" style="flex:1"></span>
+      <button id="bCheckUpd">檢查更新</button>
+      <button id="bDoUpd" hidden>立即更新</button>
+    </div>
+  </div>
+  <div class="note">金鑰只存在這台電腦的 <code>ui_config.json</code>，不會上傳到 GitHub。</div>
+  <div class="actions">
+    <button id="bClearKey">刪除金鑰</button>
+    <button id="bCancel">取消</button>
+    <button class="primary" id="bSaveCfg">儲存</button>
+  </div>
+</dialog>
+
+<script type="module">
+const $ = (s) => document.querySelector(s);
+const api = async (path, body) => {
+  const r = await fetch(path, body === undefined ? {} : {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  return r.json();
+};
+
+let INFO = null, after = 0, modelRev = -1, busy = "", stage = "shot", threeView = null;
+
+// ---------------- 事件輪詢 ----------------
+function addMsg(ev) {
+  const d = document.createElement("div");
+  d.className = "msg " + ev.kind;
+  d.textContent = ev.text;
+  $("#log").appendChild(d);
+}
+async function poll() {
+  try {
+    const r = await api("/api/events?after=" + after);
+    const atBottom = $("#chatPane").scrollHeight - $("#chatPane").scrollTop - $("#chatPane").clientHeight < 40;
+    for (const ev of r.events) { addMsg(ev); after = ev.id; }
+    if (r.events.length && atBottom) $("#chatPane").scrollTop = $("#chatPane").scrollHeight;
+    setBusy(r.busy);
+    if (r.model_rev !== modelRev) { modelRev = r.model_rev; refreshAll(); }
+  } catch (e) {
+    setBusy("⚠ 跟介面程式的連線中斷了（ui.bat 的視窗是不是被關掉了？）");
+  }
+  setTimeout(poll, 800);
+}
+function setBusy(b) {
+  busy = b || "";
+  $("#busy").textContent = busy;
+  $("#busy").classList.toggle("on", !!busy && !busy.startsWith("⚠"));
+  for (const id of ["#bSend", "#bRunTool", "#bConnect", "#bNew", "#bOpen", "#bSave", "#bUndo", "#bRebuild"])
+    $(id).disabled = !!busy;
+}
+
+// ---------------- 狀態、特徵樹 ----------------
+let stateBusy = false;
+async function refreshState() {
+  if (stateBusy) return; stateBusy = true;
+  try {
+    const s = await api("/api/state");
+    $("#connDot").classList.toggle("on", !!s.connected);
+    if (!s.connected) { $("#docInfo").textContent = "尚未連線（按「連線」）"; renderTree(null); return s; }
+    $("#docInfo").innerHTML = s.doc
+      ? `<b></b>${s.dirty ? " ●未存檔" : ""} · SOLIDWORKS ${s.sw_version}`
+      : `沒有開啟的文件 · SOLIDWORKS ${s.sw_version}`;
+    if (s.doc) $("#docInfo b").textContent = s.doc;
+    renderTree(s);
+    return s;
+  } finally { stateBusy = false; }
+}
+function renderTree(s) {
+  const tree = $("#tree");
+  tree.innerHTML = "";
+  $("#box").textContent = "";
+  if (!s || !s.doc) { tree.innerHTML = '<div class="empty">尚未開啟文件</div>'; return; }
+  for (const f of s.features || []) {
+    const d = document.createElement("div");
+    d.className = "feat" + (f.suppressed ? " sup" : "");
+    const n = document.createElement("div");
+    n.className = "fname";
+    n.innerHTML = "<span></span><span class='ftype'></span>";
+    n.children[0].textContent = f.name;
+    n.children[1].textContent = f.type;
+    d.appendChild(n);
+    for (const dim of f.dims) d.appendChild(dimRow(dim));
+    tree.appendChild(d);
+  }
+  if (s.box) {
+    const [x0, y0, z0, x1, y1, z1] = s.box, r = (v) => +v.toFixed(2);
+    $("#box").textContent = `尺寸範圍：X ${r(x1 - x0)} × Y ${r(y1 - y0)} × Z ${r(z1 - z0)} mm`;
+  }
+}
+function dimRow(dim) {
+  const row = document.createElement("div");
+  row.className = "dim";
+  row.innerHTML = "<span></span><span class='v' title='點兩下修改'></span>";
+  row.children[0].textContent = dim.name;
+  const v = row.children[1];
+  v.textContent = `${dim.value} ${dim.unit}`;
+  v.ondblclick = () => {
+    const inp = document.createElement("input");
+    inp.type = "number"; inp.step = "any"; inp.value = dim.value;
+    v.replaceWith(inp); inp.focus(); inp.select();
+    const done = (save) => {
+      if (save && inp.value !== "" && +inp.value !== dim.value)
+        runTool("set_dimension", { full_name: dim.full_name, value: +inp.value, is_angle: dim.is_angle });
+      inp.replaceWith(v);
+    };
+    inp.onkeydown = (e) => { if (e.key === "Enter") done(true); if (e.key === "Escape") done(false); };
+    inp.onblur = () => done(false);
+  };
+  return row;
+}
+
+// ---------------- 預覽 ----------------
+let shotUrl = null, shotBusy = false;
+async function refreshShot() {
+  if (shotBusy) return; shotBusy = true;
+  try {
+    const st = $("#stage");
+    const r = await fetch(`/api/snapshot?w=${Math.round(st.clientWidth * devicePixelRatio)}&h=${Math.round(st.clientHeight * devicePixelRatio)}&t=${Date.now()}`);
+    if (!r.ok) { const t = await r.text(); showStageMsg(t === "目前沒有開啟的文件" ? "沒有開啟的文件：按「新零件」或「開啟…」" : "還無法取得畫面：" + t); return; }
+    const blob = await r.blob();
+    if (shotUrl) URL.revokeObjectURL(shotUrl);
+    shotUrl = URL.createObjectURL(blob);
+    $("#shot").src = shotUrl;
+    showStageMsg("");
+    $("#stamp").hidden = false;
+    $("#stamp").textContent = "更新於 " + new Date().toLocaleTimeString();
+  } catch (e) {
+    showStageMsg("無法取得畫面");
+  } finally { shotBusy = false; }
+}
+function showStageMsg(t) { $("#stageMsg").textContent = t; $("#stageMsg").hidden = !t; }
+async function refresh3D() {
+  if (!threeView) {
+    try { threeView = await makeThree($("#three")); }
+    catch (e) { showStageMsg("3D 預覽需要網路下載 three.js（只有第一次）。目前無法載入，請用「SOLIDWORKS 畫面」。"); return; }
+  }
+  showStageMsg("匯出 STL 中…");
+  const r = await fetch("/api/stl?t=" + Date.now());
+  if (!r.ok) { showStageMsg("無法 3D 預覽：" + await r.text()); return; }
+  threeView.load(await r.arrayBuffer());
+  showStageMsg("");
+}
+async function refreshAll() {
+  const s = await refreshState();
+  if (!s || !s.doc) { $("#shot").removeAttribute("src"); showStageMsg(s && s.connected ? "沒有開啟的文件：按「新零件」或「開啟…」" : "連線 SOLIDWORKS 並開啟零件後，這裡會顯示目前的模型畫面"); return; }
+  if (stage === "shot") refreshShot(); else refresh3D();
+}
+// 自動更新：在 SOLIDWORKS 或 VS Code 裡改了模型，這邊也會跟著變
+setInterval(() => {
+  if ($("#auto").checked && !busy && !document.hidden && stage === "shot") { refreshState().then((s) => s && s.doc && refreshShot()); }
+}, 4000);
+
+async function makeThree(el) {
+  const THREE = await import("three");
+  const { OrbitControls } = await import("three/addons/controls/OrbitControls.js");
+  const { STLLoader } = await import("three/addons/loaders/STLLoader.js");
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(devicePixelRatio);
+  el.appendChild(renderer.domElement);
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xe9ecef);
+  const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 100000);
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 1.6));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.6); camera.add(sun); sun.position.set(1, 2, 3); scene.add(camera);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  const mat = new THREE.MeshStandardMaterial({ color: 0xb8c4cf, metalness: 0.2, roughness: 0.55 });
+  const edgeMat = new THREE.LineBasicMaterial({ color: 0x2b3440 });
+  const axes = new THREE.AxesHelper(1); scene.add(axes);
+  let group = null, first = true;
+  const resize = () => {
+    const w = el.clientWidth, h = el.clientHeight; if (!w || !h) return;
+    renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+  };
+  new ResizeObserver(resize).observe(el); resize();
+  renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+  return {
+    load(buf) {
+      const geo = new STLLoader().parse(buf);
+      // SOLIDWORKS 匯出的 STL 單位依系統設定（通常是 mm），這裡只用相對大小，不影響顯示
+      geo.computeVertexNormals();
+      if (group) { scene.remove(group); group.traverse((o) => o.geometry && o.geometry.dispose()); }
+      group = new THREE.Group();
+      group.add(new THREE.Mesh(geo, mat));
+      group.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 25), edgeMat));
+      scene.add(group);
+      geo.computeBoundingBox();
+      const box = geo.boundingBox, size = box.getSize(new THREE.Vector3()).length() || 1, c = box.getCenter(new THREE.Vector3());
+      axes.scale.setScalar(size * 0.3);
+      if (first) {  // 第一次載入時擺成等角視圖，之後保留使用者轉過的角度
+        first = false;
+        controls.target.copy(c);
+        camera.position.copy(c).add(new THREE.Vector3(1, 0.8, 1).normalize().multiplyScalar(size * 1.6));
+        camera.near = size / 1000; camera.far = size * 100; camera.updateProjectionMatrix();
+      }
+    },
+  };
+}
+
+// ---------------- 指令 ----------------
+async function send() {
+  const text = $("#input").value.trim();
+  if (!text || busy) return;
+  const r = await api("/api/chat", { text });
+  if (r.ok) $("#input").value = ""; else alertMsg(r.error);
+}
+async function runTool(name, args = {}) {
+  const r = await api("/api/tool", { name, args });
+  if (!r.ok) alertMsg(r.error);
+}
+function alertMsg(t) { addMsg({ kind: "error", text: t }); $("#chatPane").scrollTop = $("#chatPane").scrollHeight; }
+
+$("#bSend").onclick = send;
+$("#input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+$("#bReset").onclick = () => api("/api/chat/reset", {});
+$("#bConnect").onclick = () => runTool("connect");
+$("#bNew").onclick = () => runTool("new_part");
+$("#bUndo").onclick = () => runTool("undo", { steps: 1 });
+$("#bRebuild").onclick = () => runTool("rebuild_and_zoom");
+$("#bOpen").onclick = () => {
+  const p = prompt("要開啟的檔案完整路徑（.sldprt / .sldasm / .slddrw）\n例如 C:\\CAD\\block.sldprt");
+  if (p) runTool("open_document", { path: p.trim().replace(/^"|"$/g, "") });
+};
+$("#bSave").onclick = () => {
+  const p = prompt("存檔路徑（副檔名決定格式：.sldprt / .step / .stl / .igs / .x_t …）\n例如 C:\\CAD\\block.sldprt");
+  if (p) runTool("save_part", { path: p.trim().replace(/^"|"$/g, "") });
+};
+$("#bTree").onclick = refreshState;
+$("#bRefresh").onclick = () => (stage === "shot" ? refreshShot() : refresh3D());
+document.querySelectorAll("[data-view]").forEach((b) => b.onclick = async () => {
+  const r = await api("/api/view", { view: b.dataset.view });
+  if (!r.ok) alertMsg(r.error); else if (stage === "shot") refreshShot();
+});
+document.querySelectorAll("[data-stage]").forEach((b) => b.onclick = () => {
+  stage = b.dataset.stage;
+  document.querySelectorAll("[data-stage]").forEach((x) => x.classList.toggle("on", x === b));
+  $("#shot").hidden = stage !== "shot"; $("#three").hidden = stage !== "three";
+  $("#viewbar").querySelectorAll("[data-view]").forEach((x) => x.disabled = stage !== "shot");
+  $("#auto").parentElement.style.visibility = stage === "shot" ? "visible" : "hidden";
+  refreshAll();
+});
+document.querySelectorAll("[data-pane]").forEach((b) => b.onclick = () => {
+  const p = b.dataset.pane;
+  document.querySelectorAll("[data-pane]").forEach((x) => x.classList.toggle("on", x === b));
+  $("#chatPane").style.display = p === "chat" ? "" : "none";
+  $("#composer").style.display = p === "chat" ? "" : "none";
+  $("#formPane").style.display = p === "form" ? "flex" : "none";
+});
+
+const EXAMPLES = [
+  "看一下目前模型資訊",
+  "建一個新零件，在前基準面畫 100×60 的矩形，伸長 20mm",
+  "把四條垂直邊做 R5 圓角",
+  "在頂面四個角各打一個直徑 8mm 的貫穿孔，孔中心離邊 10mm",
+  "把方塊薄殼成 2mm，頂面開口",
+];
+for (const t of EXAMPLES) {
+  const b = document.createElement("button"); b.textContent = t;
+  b.onclick = () => { $("#input").value = t; $("#input").focus(); };
+  $("#chips").appendChild(b);
+}
+
+// ---------------- 工具表單（依工具的參數自動產生） ----------------
+function baseType(sch) {
+  if (sch.anyOf) { const nn = sch.anyOf.filter((x) => x.type !== "null"); if (nn.length === 1) return baseType(nn[0]); return "json"; }
+  if (sch.type === "number" || sch.type === "integer" || sch.type === "boolean" || sch.type === "string") return sch.type;
+  return "json";
+}
+function buildForm(tool) {
+  $("#toolDesc").textContent = tool.description;
+  const f = $("#fields"); f.innerHTML = "";
+  const props = tool.input_schema.properties || {}, req = new Set(tool.input_schema.required || []);
+  for (const [k, sch] of Object.entries(props)) {
+    const t = baseType(sch), wrap = document.createElement("div");
+    wrap.className = "field";
+    const lab = document.createElement("label");
+    lab.innerHTML = `<span></span>${req.has(k) ? '<span class="req"> *</span>' : ""} <span class="ty"></span>`;
+    lab.children[0].textContent = k;
+    lab.querySelector(".ty").textContent = { number: "數字", integer: "整數", boolean: "是/否", string: "文字", json: "JSON，例如 [[0,0],[10,0]]" }[t];
+    wrap.appendChild(lab);
+    let inp;
+    if (t === "boolean") { inp = document.createElement("input"); inp.type = "checkbox"; inp.checked = !!sch.default; }
+    else if (t === "json") { inp = document.createElement("textarea"); inp.placeholder = sch.default != null ? JSON.stringify(sch.default) : "留空 = 不指定"; }
+    else { inp = document.createElement("input"); inp.type = t === "string" ? "text" : "number"; if (t !== "string") inp.step = "any"; inp.placeholder = sch.default != null && sch.default !== "" ? "預設 " + sch.default : (req.has(k) ? "必填" : "留空 = 不指定"); }
+    inp.dataset.key = k; inp.dataset.t = t; inp.dataset.req = req.has(k) ? "1" : "";
+    wrap.appendChild(inp);
+    f.appendChild(wrap);
+  }
+  if (!Object.keys(props).length) f.innerHTML = '<div class="empty">這個工具不需要參數</div>';
+}
+function readForm() {
+  const args = {};
+  for (const inp of $("#fields").querySelectorAll("[data-key]")) {
+    const k = inp.dataset.key, t = inp.dataset.t;
+    if (t === "boolean") { args[k] = inp.checked; continue; }
+    const v = inp.value.trim();
+    if (v === "") { if (inp.dataset.req) throw new Error(`${k} 是必填`); continue; }
+    if (t === "number") args[k] = parseFloat(v);
+    else if (t === "integer") args[k] = parseInt(v, 10);
+    else if (t === "json") { try { args[k] = JSON.parse(v); } catch { throw new Error(`${k} 不是正確的 JSON`); } }
+    else args[k] = v;
+  }
+  return args;
+}
+$("#toolSel").onchange = () => buildForm(INFO.tools.find((t) => t.name === $("#toolSel").value));
+$("#bRunTool").onclick = () => {
+  let args; try { args = readForm(); } catch (e) { return alertMsg(e.message); }
+  // 切回 AI 指令頁，看執行結果
+  runTool($("#toolSel").value, args);
+  document.querySelector('[data-pane="chat"]').click();
+};
+
+// ---------------- 設定 ----------------
+function renderAiBadge() {
+  const m = { api: "AI：API（" + INFO.model + "）", claude_code: "AI：Claude Code", none: "AI：未設定" }[INFO.backend];
+  $("#aiBadge").textContent = m;
+  $("#hint").textContent = INFO.backend === "none" ? "尚未設定 AI，請按「⚙ 設定」，或改用「工具表單」" : "";
+}
+$("#bSettings").onclick = () => {
+  $("#sBackend").value = INFO.backend_setting || "auto";
+  $("#sModel").innerHTML = INFO.models.map((m) => `<option>${m}</option>`).join("");
+  $("#sModel").value = INFO.model;
+  $("#sEffort").value = INFO.effort || "medium";
+  $("#sKey").value = "";
+  $("#sKeyNote").textContent = (INFO.has_key ? (INFO.key_from_env ? "目前使用環境變數 ANTHROPIC_API_KEY。" : "已儲存金鑰。") : "尚未設定金鑰。")
+    + (INFO.has_claude_cli ? " 偵測到 Claude Code。" : " 沒有偵測到 Claude Code（claude 指令）。")
+    + " 金鑰在 console.anthropic.com 的 API Keys 建立，依用量計費。";
+  $("#sVersion").textContent = "v" + INFO.version;
+  $("#bDoUpd").hidden = true;
+  $("#dlgSettings").showModal();
+};
+$("#bCancel").onclick = () => $("#dlgSettings").close();
+$("#bClearKey").onclick = async () => { await api("/api/config", { api_key: "" }); await loadInfo(); $("#dlgSettings").close(); };
+$("#bSaveCfg").onclick = async () => {
+  const body = { backend: $("#sBackend").value, model: $("#sModel").value, effort: $("#sEffort").value };
+  if ($("#sKey").value.trim()) body.api_key = $("#sKey").value.trim();
+  await api("/api/config", body);
+  await loadInfo();
+  $("#dlgSettings").close();
+};
+$("#bCheckUpd").onclick = async () => {
+  $("#sVersion").textContent = "檢查中…";
+  const r = await api("/api/check_update", {});
+  if (!r.ok) { $("#sVersion").textContent = "無法檢查：" + r.error; return; }
+  $("#sVersion").textContent = r.newer ? `目前 v${r.local}，有新版 v${r.latest}` : `v${r.local}，已是最新版`;
+  $("#bDoUpd").hidden = !r.newer;
+};
+$("#bDoUpd").onclick = async () => { await api("/api/update", {}); $("#dlgSettings").close(); };
+
+async function loadInfo() {
+  INFO = await api("/api/info");
+  renderAiBadge();
+  if (!$("#toolSel").options.length) {
+    for (const t of INFO.tools) {
+      const o = document.createElement("option");
+      o.value = t.name; o.textContent = `${t.name} — ${(t.description.split("\n")[0] || "").slice(0, 40)}`;
+      $("#toolSel").appendChild(o);
+    }
+    buildForm(INFO.tools[0]);
+  }
+}
+
+await loadInfo();
+poll();
+</script>
+</body>
+</html>
