@@ -49,6 +49,7 @@
   .dim .v { color: var(--tool); cursor: pointer; border-bottom: 1px dashed transparent; }
   .dim .v:hover { border-bottom-color: var(--tool); }
   .dim input { width: 80px; padding: 1px 4px; }
+  .halt { padding: 8px 10px; font-size: 12px; color: #fff; background: #b3261e; white-space: pre-wrap; }
   .box { padding: 8px 10px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); }
   .empty { padding: 16px 10px; color: var(--muted); }
 
@@ -123,6 +124,7 @@
   <!-- 左：特徵樹 -->
   <section class="panel">
     <h2><span class="grow">特徵樹與尺寸</span><button id="bTree" title="重新整理">↻</button></h2>
+    <div class="halt" id="halt" hidden></div>
     <div class="scroll" id="tree"><div class="empty">尚未開啟文件</div></div>
     <div class="box" id="box"></div>
   </section>
@@ -252,6 +254,9 @@ async function refreshState() {
   if (stateBusy) return; stateBusy = true;
   try {
     const s = await api("/api/state");
+    if (s.locked) return null;  // 另一個程式正在操作 SOLIDWORKS，保留目前畫面，下次再更新
+    $("#halt").hidden = !s.halted;
+    $("#halt").textContent = s.halted ? "⚠ 建模已停止（自動復原失敗），請先在 SOLIDWORKS 檢查模型：\n" + s.halted + "確認沒問題後，用工具表單執行 resume_modeling 解除。" : "";
     $("#connDot").classList.toggle("on", !!s.connected);
     if (!s.connected) { $("#docInfo").textContent = "尚未連線（按「連線」）"; renderTree(null); return s; }
     $("#docInfo").innerHTML = s.doc
@@ -290,14 +295,14 @@ function dimRow(dim) {
   row.innerHTML = "<span></span><span class='v' title='點兩下修改'></span>";
   row.children[0].textContent = dim.name;
   const v = row.children[1];
-  v.textContent = `${dim.value} ${dim.unit}`;
+  v.textContent = dim.unit ? `${dim.value} ${dim.unit}` : `${dim.value}`;
   v.ondblclick = () => {
     const inp = document.createElement("input");
-    inp.type = "number"; inp.step = "any"; inp.value = dim.value;
+    inp.type = "number"; inp.step = dim.kind === "integer" ? "1" : "any"; inp.value = dim.value;
     v.replaceWith(inp); inp.focus(); inp.select();
     const done = (save) => {
       if (save && inp.value !== "" && +inp.value !== dim.value)
-        runTool("set_dimension", { full_name: dim.full_name, value: +inp.value, is_angle: dim.is_angle });
+        runTool("set_dimension", { full_name: dim.full_name, value: +inp.value });  // 單位由伺服器依尺寸類型判斷
       inp.replaceWith(v);
     };
     inp.onkeydown = (e) => { if (e.key === "Enter") done(true); if (e.key === "Escape") done(false); };

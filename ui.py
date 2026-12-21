@@ -132,7 +132,7 @@ TOOLS = _list_tools()
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
 # 改變模型的工具執行後要刷新畫面；只是讀資料的就不用
-READ_ONLY_TOOLS = {"get_model_info", "list_edges", "check_update", "connect"}
+READ_ONLY_TOOLS = {"get_model_info", "list_edges", "check_update", "connect", "resume_modeling"}
 
 
 def call_tool(name: str, args: dict[str, Any]) -> str:
@@ -149,9 +149,11 @@ def call_tool(name: str, args: dict[str, Any]) -> str:
     return str(result)
 
 
-def on_com(fn: Any, *args: Any) -> Any:
-    """在 server.py 的 COM 專用執行緒上跑（跟工具同一條，避免 COM 跨執行緒問題）。"""
-    return server._executor.submit(fn, *args).result()
+def on_com(fn: Any, *args: Any, timeout_s: float = 3) -> Any:
+    """在 server.py 的 COM 專用執行緒上跑（跟工具同一條，避免 COM 跨執行緒問題），
+    並拿跨程序共用鎖：別的程式（例如介面裡的 AI）正在建模時，不去讀畫面或另存 STL 干擾它。
+    等不到鎖會丟 server.BusyError。"""
+    return server._executor.submit(lambda: server.locked(fn, *args, timeout_s=timeout_s)).result()
 
 
 # ==========================================================================
@@ -208,18 +210,17 @@ def _dim_entry(disp: Any) -> dict[str, Any] | None:
     dim = disp.GetDimension2(0)
     if dim is None:
         return None
-    val = dim.SystemValue
-    is_angle = False
-    try:
-        is_angle = dim.GetType() == 2  # swDimensionParamTypeDoubleAngular
-    except Exception:  # noqa: BLE001
-        pass
+    kind = server.dim_kind(dim)  # 長度 / 角度 / 整數，依 SOLIDWORKS 回報的尺寸類型
+    if kind == "unknown":  # 顯示原始系統值；set_dimension 會拒絕修改，避免用錯單位
+        return {"full_name": dim.FullName, "name": dim.Name, "kind": kind,
+                "value": round(dim.SystemValue, 6), "unit": "（未知類型）", "is_angle": False}
     return {
         "full_name": dim.FullName,
         "name": dim.Name,
-        "value": round(val / server.DEG if is_angle else val / server.MM, 4),
-        "unit": "°" if is_angle else "mm",
-        "is_angle": is_angle,
+        "kind": kind,
+        "value": round(server.dim_to_user(kind, dim.SystemValue), 4),
+        "unit": server.DIM_UNIT[kind],
+        "is_angle": kind == "angle",
     }
 
 
@@ -227,7 +228,9 @@ def _state() -> dict[str, Any]:
     """文件名稱、特徵樹、尺寸、包絡範圍。"""
     app = server.sw()
     model = app.ActiveDoc
-    info: dict[str, Any] = {"connected": True, "sw_version": str(app.RevisionNumber()), "doc": None}
+    info: dict[str, Any] = {
+        "connected": True, "sw_version": str(app.RevisionNumber()), "doc": None, "halted": server.halted(),
+    }
     if model is None:
         return info
     info["doc"] = model.GetTitle()
@@ -269,6 +272,8 @@ def _state() -> dict[str, Any]:
 def safe_state() -> dict[str, Any]:
     try:
         return on_com(_state)
+    except server.BusyError:
+        return {"connected": True, "locked": True}
     except Exception as e:  # noqa: BLE001
         return {"connected": False, "error": str(e)}
 
@@ -331,7 +336,8 @@ class ClaudeCodeChat:
             exe, "-p", "--output-format", "stream-json", "--verbose",
             "--mcp-config", str(mcp_cfg), "--strict-mcp-config",
             "--allowedTools", "mcp__solidworks",
-            "--disallowedTools", "mcp__solidworks__update_server",  # 更新要使用者自己按按鈕
+            # 更新、解除停止狀態都要使用者自己操作，AI 不能呼叫
+            "--disallowedTools", "mcp__solidworks__update_server", "mcp__solidworks__resume_modeling",
         ]
         if cfg.get("model"):
             cmd += ["--model", cfg["model"]]

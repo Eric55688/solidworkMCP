@@ -19,16 +19,20 @@ SOLIDWORKS API 內部使用公尺，本程式會自動換算。
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import functools
 import math
 import os
 import re
+import tempfile
+import time
 import traceback
+from pathlib import Path
 from typing import Any, Callable
 
 import updater
 
-VERSION = "1.2.2"  # 每次發佈新功能都要調高，check_update / update.bat 靠它判斷有沒有新版
+VERSION = "1.3.0"  # 每次發佈新功能都要調高，check_update / update.bat 靠它判斷有沒有新版
 
 try:  # mcp 2.x
     from mcp.server.mcpserver import MCPServer as _Server
@@ -37,6 +41,7 @@ except ImportError:  # mcp 1.x
 
 import pythoncom
 import win32com.client
+import win32event
 from win32com.client import VARIANT
 
 mcp = _Server(
@@ -48,6 +53,11 @@ mcp = _Server(
         "fillet / chamfer / shell / hole -> linear_pattern / circular_pattern / mirror -> save_part. "
         "For fillet/chamfer, pick edges with list_edges or an `edges` filter such as 'parallel_z' or 'z=20'. "
         "Call get_model_info to see features and dimensions before editing. "
+        "Always pass the sketch name returned by a sketch tool as sketch_name to the next feature tool. "
+        "set_dimension takes mm for lengths, degrees for angles and whole numbers for integer dimensions "
+        "(it detects the type itself). If a modelling tool fails, the server has already removed everything "
+        "that tool created, so do not call undo for it. If the server reports that modelling is stopped, "
+        "tell the user and never call resume_modeling unless the user explicitly asks. "
         "check_update / update_server update this server from GitHub."
     ),
 )
@@ -65,6 +75,8 @@ SW_DOC_PART = 1
 SW_DOC_ASSEMBLY = 2
 SW_DOC_DRAWING = 3
 SW_DEFAULT_TEMPLATE_PART = 8  # swUserPreferenceStringValue_e.swDefaultTemplatePart
+SW_INPUT_DIM_ON_CREATE = 10  # swUserPreferenceToggle_e.swInputDimValOnCreate（加尺寸時跳出輸入框）
+SW_DELETE_KEEP_ABSORBED = 0  # DeleteSelection2 選項 0：只刪特徵本身，被吸收的草圖留下（之後另行判斷）
 END_BLIND, END_THROUGH_ALL, END_MIDPLANE = 0, 1, 6
 PLANE_INDEX = {"front": 0, "top": 1, "right": 2}
 # 參考軸 = 兩個基準面的交線：X 軸 = 前∩上，Y 軸 = 前∩右，Z 軸 = 上∩右
@@ -72,21 +84,432 @@ AXIS_PLANES = {"x": ("front", "top"), "y": ("front", "right"), "z": ("top", "rig
 THIN_SIDE = {"one_side": 0, "other_side": 1, "mid_plane": 2}  # swThinWallType_e
 DEG = math.pi / 180
 
+# swConstrainedStatus_e
+SKETCH_STATUS = {1: "未知", 2: "尚未完全定義", 3: "完全定義", 4: "過度定義", 5: "無解", 6: "無效解", 7: "自動求解已關閉"}
+SKETCH_STATUS_BAD = {4, 5, 6}
 
-def com_tool(fn: Callable[..., Any]) -> Callable[..., Any]:
-    """把工具函式丟到 COM 執行緒執行，並把錯誤轉成可讀文字回傳給 AI。"""
+# --------------------------------------------------------------------------
+# 尺寸類型（swDimensionParamType_e）
+#   官方文件：Unknown = -1、DoubleLinear = 0、DoubleAngular = 1、Integer = 2
+#   連線時會再從本機 SOLIDWORKS 的 swconst.tlb 讀一次實際數值，讀不到才用這組。
+# --------------------------------------------------------------------------
+DIM_TYPE_DOC = {0: "length", 1: "angle", 2: "integer"}
+_DIM_ENUM_NAMES = {
+    "swDimensionParamTypeDoubleLinear": "length",
+    "swDimensionParamTypeDoubleAngular": "angle",
+    "swDimensionParamTypeInteger": "integer",
+}
+DIM_KIND_ZH = {"length": "長度", "angle": "角度", "integer": "整數", "unknown": "未知類型"}
+DIM_UNIT = {"length": "mm", "angle": "°", "integer": ""}
+_dim_types: dict[int, str] | None = None
+_dim_types_source = ""
 
-    @functools.wraps(fn)
-    def wrapper(*args: Any, **kwargs: Any) -> Any:
-        def run() -> Any:
-            try:
-                return fn(*args, **kwargs)
-            except Exception as e:  # noqa: BLE001
-                return f"錯誤 / Error: {e}\n{traceback.format_exc(limit=3)}"
 
-        return _executor.submit(run).result()
+def _load_dim_types_from_typelib() -> dict[int, str] | None:
+    """從 SOLIDWORKS 安裝資料夾的 swconst.tlb 讀出 swDimensionParamType_e 的實際數值。"""
+    exe = str(sw().GetExecutablePath() or "")
+    folder = os.path.dirname(exe) if exe.lower().endswith(".exe") else exe
+    tlb = pythoncom.LoadTypeLib(os.path.join(folder, "swconst.tlb"))
+    for i in range(tlb.GetTypeInfoCount()):
+        if tlb.GetDocumentation(i)[0] != "swDimensionParamType_e":
+            continue
+        info = tlb.GetTypeInfo(i)
+        out: dict[int, str] = {}
+        for j in range(info.GetTypeAttr().cVars):
+            vd = info.GetVarDesc(j)
+            kind = _DIM_ENUM_NAMES.get(info.GetNames(vd.memid)[0])
+            if kind:
+                out[int(vd.value)] = kind
+        if set(out.values()) == {"length", "angle", "integer"}:
+            return out
+    return None
 
-    return mcp.tool()(wrapper)
+
+def dim_type_map() -> tuple[dict[int, str], str]:
+    """回傳 (數值→類型, 來源說明)。"""
+    global _dim_types, _dim_types_source
+    if _dim_types is None:
+        try:
+            found = _load_dim_types_from_typelib()
+        except Exception:  # noqa: BLE001
+            found = None
+        if found:
+            _dim_types, _dim_types_source = found, "本機 swconst.tlb"
+        else:
+            _dim_types, _dim_types_source = dict(DIM_TYPE_DOC), "官方文件數值"
+    return _dim_types, _dim_types_source
+
+
+def dim_kind(dim: Any) -> str:
+    """'length' / 'angle' / 'integer' / 'unknown'，一律由 SOLIDWORKS 回報的尺寸類型判斷。"""
+    try:
+        t = int(_value(dim.GetType))
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    return dim_type_map()[0].get(t, "unknown")
+
+
+def dim_to_user(kind: str, system_value: float) -> float:
+    """系統值（公尺 / 弧度 / 整數）→ 使用者單位（mm / 度 / 整數）。"""
+    if kind == "length":
+        return system_value / MM
+    if kind == "angle":
+        return system_value / DEG
+    if kind == "integer":
+        return int(round(system_value))
+    raise ValueError("未知類型的尺寸無法換算")
+
+
+def dim_to_system(kind: str, value: float) -> float:
+    value = _finite("value", value)
+    if kind == "length":
+        return value * MM
+    if kind == "angle":
+        return value * DEG
+    if kind == "integer":
+        if value != int(value):
+            raise ValueError(f"這是整數尺寸（例如陣列數量），不能設成 {value}")
+        return float(int(value))
+    raise ValueError("未知類型的尺寸無法修改")
+
+
+def fmt_dim(kind: str, system_value: float) -> str:
+    if kind == "unknown":
+        return f"{system_value}（未知類型的系統值）"
+    v = dim_to_user(kind, system_value)
+    if kind == "integer":
+        return str(v)
+    return f"{round(v, 4)}{' ' if kind == 'length' else ''}{DIM_UNIT[kind]}"
+
+
+# --------------------------------------------------------------------------
+# 跨程序共用鎖：VS Code 的 MCP、操作介面 ui.py、介面裡的 AI（另一個 server.py 程序）
+# 都用同一個 Windows 具名 mutex，一次只有一個「完整工具操作」在改 SOLIDWORKS。
+# 一個工具（例如 hole：選面→畫草圖→除料→沉頭）從頭到尾都在鎖裡。
+# 這個鎖擋不住使用者在 SOLIDWORKS 視窗裡手動操作。
+# --------------------------------------------------------------------------
+LOCK_NAME = "Local\\SolidworksMCP_ModelLock"
+LOCK_TIMEOUT_S = 120
+
+
+class ModelLock:
+    """同一程序內可重入（所有 COM 呼叫都在同一條執行緒）。"""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.handle: Any = None
+        self.depth = 0
+
+    @contextlib.contextmanager
+    def hold(self, timeout_s: float | None = None) -> Any:
+        if timeout_s is None:
+            timeout_s = LOCK_TIMEOUT_S
+        if self.depth == 0:
+            if self.handle is None:
+                self.handle = win32event.CreateMutex(None, False, self.name)
+            r = win32event.WaitForSingleObject(self.handle, int(timeout_s * 1000))
+            if r not in (win32event.WAIT_OBJECT_0, win32event.WAIT_ABANDONED):
+                raise BusyError(
+                    f"另一個程式（VS Code 的 MCP、操作介面或介面裡的 AI）正在操作 SOLIDWORKS，"
+                    f"等了 {timeout_s:g} 秒還沒結束。這個指令沒有執行，請稍後再試。"
+                )
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+            if self.depth == 0:
+                win32event.ReleaseMutex(self.handle)
+
+
+class BusyError(RuntimeError):
+    pass
+
+
+MODEL_LOCK = ModelLock(LOCK_NAME)
+
+
+def locked(fn: Callable[..., Any], *args: Any, timeout_s: float | None = None) -> Any:
+    """在鎖裡執行（給 ui.py 讀畫面、特徵樹用；要在 COM 執行緒上呼叫）。"""
+    with MODEL_LOCK.hold(timeout_s):
+        return fn(*args)
+
+
+# --------------------------------------------------------------------------
+# 停止狀態：自動復原失敗時寫入，所有程序都看得到；使用者確認模型後呼叫 resume_modeling 解除
+# --------------------------------------------------------------------------
+HALT_FILE = Path(tempfile.gettempdir()) / "solidworks-mcp-halt.txt"
+
+
+def halted() -> str | None:
+    try:
+        return HALT_FILE.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def set_halt(reason: str) -> None:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    with HALT_FILE.open("a", encoding="utf-8") as f:
+        f.write(f"[{stamp}] {reason}\n")
+
+
+def clear_halt() -> None:
+    try:
+        HALT_FILE.unlink()
+    except FileNotFoundError:
+        pass
+
+
+# --------------------------------------------------------------------------
+# 工具包裝：鎖 → 檢查停止狀態 → （改模型的工具）交易：失敗只撤回本次建立的特徵
+# --------------------------------------------------------------------------
+_pinned: list[Any] = []  # 交易中鎖定的目標文件（只在 COM 執行緒上使用）
+
+
+class UserError(ValueError):
+    """參數或狀態錯誤：訊息已經講清楚，不用附 traceback。"""
+
+
+def com_tool(kind: str = "model") -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """kind：
+    read  — 只讀（不檢查停止狀態，不開交易）
+    doc   — 換文件 / 復原等，不開交易
+    save  — 存檔，停止狀態下拒絕
+    model — 修改目前零件：停止狀態下拒絕；失敗時撤回本次建立的特徵
+    """
+
+    def deco(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            def run() -> Any:
+                try:
+                    with MODEL_LOCK.hold():
+                        if kind in ("model", "save"):
+                            h = halted()
+                            if h:
+                                raise UserError(
+                                    "建模已停止：之前的自動復原沒有成功，模型狀態不確定。\n" + h
+                                    + "請先在 SOLIDWORKS 檢查模型（必要時手動復原或重新開檔），"
+                                    "確認沒問題後由使用者呼叫 resume_modeling 解除。"
+                                )
+                        if kind == "model":
+                            return _transaction(fn, args, kwargs)
+                        return fn(*args, **kwargs)
+                except (UserError, BusyError, OperationFailed) as e:
+                    return f"錯誤 / Error: {e}"
+                except Exception as e:  # noqa: BLE001
+                    return f"錯誤 / Error: {e}\n{traceback.format_exc(limit=3)}"
+
+            return _executor.submit(run).result()
+
+        return mcp.tool()(wrapper)
+
+    return deco
+
+
+class OperationFailed(RuntimeError):
+    pass
+
+
+def _same(a: Any, b: Any) -> bool:
+    """兩個 COM 物件是不是同一個（比較 IUnknown）。"""
+    if a is None or b is None:
+        return a is b
+    try:
+        return a._oleobj_ == b._oleobj_
+    except Exception:  # noqa: BLE001
+        return a is b
+
+
+def _feature_names(model: Any) -> list[str]:
+    names = []
+    feat = model.FirstFeature()
+    while feat is not None:
+        names.append(feat.Name)
+        feat = feat.GetNextFeature()
+    return names
+
+
+def _feature_error(feat: Any) -> tuple[int, bool]:
+    """(錯誤碼, 是否只是警告)。用 GetErrorCode2（有 out 參數，要指定型別呼叫），不行再用舊版 GetErrorCode。"""
+    try:
+        ole = feat._oleobj_
+        code, warn = ole.InvokeTypes(
+            ole.GetIDsOfNames("GetErrorCode2"), 0, pythoncom.DISPATCH_METHOD,
+            (pythoncom.VT_I4, 0), ((pythoncom.VT_BOOL | pythoncom.VT_BYREF, 2),), False,
+        )
+        return int(code), bool(warn)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return int(_value(feat.GetErrorCode)), False
+    except Exception:  # noqa: BLE001
+        return 0, False
+
+
+def _feature_errors(model: Any) -> dict[str, int]:
+    """所有有錯誤（不含警告）的特徵 {名稱: 錯誤碼}。"""
+    out = {}
+    feat = model.FirstFeature()
+    while feat is not None:
+        code, warn = _feature_error(feat)
+        if code and not warn:
+            out[feat.Name] = code
+        feat = feat.GetNextFeature()
+    return out
+
+
+def _new_errors(before: dict[str, int], model: Any) -> dict[str, int]:
+    return {n: c for n, c in _feature_errors(model).items() if n not in before}
+
+
+def _active_sketch(model: Any) -> Any:
+    try:
+        return _value(model.SketchManager.ActiveSketch)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+class _Snapshot:
+    def __init__(self, model: Any) -> None:
+        self.names = set(_feature_names(model))
+        self.errors = _feature_errors(model)
+
+
+def _transaction(fn: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    model = sw().ActiveDoc
+    if model is None:
+        raise UserError("目前沒有開啟的文件，請先呼叫 new_part 或 open_document。")
+    if _active_sketch(model) is not None:
+        raise UserError(
+            "SOLIDWORKS 目前正在編輯一張草圖（可能是手動操作或其他程式留下的）。"
+            "請先在 SOLIDWORKS 退出草圖再下指令；這個指令沒有修改模型。"
+        )
+    snap = _Snapshot(model)
+    _pinned.append(model)
+    try:
+        result = fn(*args, **kwargs)
+        doc()  # 確認目標文件從頭到尾沒有被切換
+        bad = _new_errors(snap.errors, model)
+        if bad:
+            raise OperationFailed(f"操作後有特徵出現重建錯誤：{_fmt_errors(bad)}")
+        return result
+    except Exception as e:
+        report = _rollback(model, snap)
+        if isinstance(e, (UserError, OperationFailed)):
+            raise type(e)(f"{e}\n{report}") from e
+        raise OperationFailed(f"{e}\n{report}\n{traceback.format_exc(limit=3)}") from e
+    finally:
+        _pinned.pop()
+
+
+def _fmt_errors(errs: dict[str, int]) -> str:
+    return "、".join(f"{n}（錯誤碼 {c}）" for n, c in errs.items())
+
+
+def _rollback(model: Any, snap: _Snapshot) -> str:
+    """只刪除本次交易新增的特徵（依名稱比對），不用 undo 猜步數，原有特徵不動。"""
+    try:
+        sk = _active_sketch(model)
+        if sk is not None:  # 交易開始時沒有在編輯草圖，所以現在編輯中的一定是本次的
+            model.SketchManager.InsertSketch(True)
+            if _active_sketch(model) is not None:
+                raise RuntimeError("無法退出本次草圖")
+        removed: list[str] = []
+        for _ in range(6):  # 刪掉特徵後，被它吸收的本次草圖會浮出來，再刪一輪
+            created = [n for n in _feature_names(model) if n not in snap.names]
+            if not created:
+                break
+            for name in reversed(created):
+                feat = model.FeatureByName(name)
+                if feat is None:
+                    continue
+                model.ClearSelection2(True)
+                if not feat.Select2(False, 0) or not model.Extension.DeleteSelection2(SW_DELETE_KEEP_ABSORBED):
+                    raise RuntimeError(f"無法刪除本次建立的 {name}")
+                removed.append(name)
+        model.ClearSelection2(True)
+        model.EditRebuild3()
+        left = [n for n in _feature_names(model) if n not in snap.names]
+        if left:
+            raise RuntimeError(f"仍有本次建立的特徵沒刪掉：{left}")
+        missing = snap.names - set(_feature_names(model))
+        if missing:
+            raise RuntimeError(f"原有特徵不見了：{sorted(missing)}")
+        bad = _new_errors(snap.errors, model)
+        if bad:
+            raise RuntimeError(f"復原後仍有特徵出錯：{_fmt_errors(bad)}")
+        if removed:
+            return f"已撤回本次建立的特徵 {removed}，模型回到這個指令之前的狀態。"
+        return "這個指令沒有留下任何特徵，模型未變動。"
+    except Exception as e:  # noqa: BLE001
+        msg = f"自動復原失敗：{e}。為避免在錯誤的模型上繼續操作，已停止後續建模指令。"
+        set_halt(msg)
+        return msg
+
+
+# --------------------------------------------------------------------------
+# 參數檢查：在動模型之前擋掉明顯錯誤
+# --------------------------------------------------------------------------
+
+
+def _finite(name: str, v: Any) -> float:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        raise UserError(f"{name} 必須是有限的數值，收到 {v!r}")
+    return float(v)
+
+
+def _positive(name: str, v: Any) -> float:
+    v = _finite(name, v)
+    if v <= 0:
+        raise UserError(f"{name} 必須大於 0，收到 {v}")
+    return v
+
+
+def _non_negative(name: str, v: Any) -> float:
+    v = _finite(name, v)
+    if v < 0:
+        raise UserError(f"{name} 不能是負數，收到 {v}")
+    return v
+
+
+def _count(name: str, v: Any, minimum: int) -> int:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v != int(v):
+        raise UserError(f"{name} 必須是整數，收到 {v!r}")
+    if int(v) < minimum:
+        raise UserError(f"{name} 至少要 {minimum}，收到 {int(v)}")
+    return int(v)
+
+
+def _point(name: str, p: Any, n: int) -> list[float]:
+    if not isinstance(p, (list, tuple)) or len(p) != n:
+        raise UserError(f"{name} 必須是 {n} 個數字的座標，收到 {p!r}")
+    return [_finite(name, v) for v in p]
+
+
+def _points(name: str, pts: Any, n: int, minimum: int = 1) -> list[list[float]]:
+    if not isinstance(pts, (list, tuple)) or len(pts) < minimum:
+        raise UserError(f"{name} 至少要 {minimum} 個座標")
+    return [_point(f"{name}[{i}]", p, n) for i, p in enumerate(pts)]
+
+
+def _plane_or_face(plane: str, face_point: list[float] | None) -> None:
+    if face_point:
+        _point("face_point", face_point, 3)
+    elif str(plane).lower() not in PLANE_INDEX:
+        raise UserError("plane 必須是 front / top / right")
+
+
+def _need(obj: Any, what: str) -> Any:
+    if obj is None:
+        raise OperationFailed(f"{what}失敗（SOLIDWORKS 沒有建立圖元）")
+    return obj
+
+
+# --------------------------------------------------------------------------
+# SOLIDWORKS 連線與文件
+# --------------------------------------------------------------------------
 
 
 def _nothing() -> VARIANT:
@@ -116,8 +539,13 @@ def sw() -> Any:
 
 def doc() -> Any:
     model = sw().ActiveDoc
+    if _pinned:
+        target = _pinned[-1]
+        if model is None or not _same(model, target):
+            raise OperationFailed("操作過程中 SOLIDWORKS 的目前文件被切換了，已停止，不會改到別的文件。")
+        return target
     if model is None:
-        raise RuntimeError("目前沒有開啟的文件，請先呼叫 new_part 或 open_document。")
+        raise UserError("目前沒有開啟的文件，請先呼叫 new_part 或 open_document。")
     return model
 
 
@@ -138,41 +566,145 @@ def _select_sketch_target(model: Any, plane: str, face_point: list[float] | None
         x, y, z = (v * MM for v in face_point)
         ok = model.Extension.SelectByID2("", "FACE", x, y, z, False, 0, _nothing(), 0)
         if not ok:
-            raise RuntimeError(f"在座標 {face_point} mm 找不到面，請確認點位在模型表面上。")
+            raise UserError(f"在座標 {face_point} mm 找不到面，請確認點位在模型表面上。")
         return
     key = plane.lower()
     if key not in PLANE_INDEX:
-        raise ValueError("plane 必須是 front / top / right")
+        raise UserError("plane 必須是 front / top / right")
     planes = _ref_planes(model)
-    planes[PLANE_INDEX[key]].Select2(False, 0)
+    if not planes[PLANE_INDEX[key]].Select2(False, 0):
+        raise OperationFailed(f"無法選取基準面 {plane}")
 
 
-def _sketch(plane: str, face_point: list[float] | None, draw: Callable[[Any], None]) -> str:
+def _sketch(plane: str, face_point: list[float] | None, draw: Callable[[Any], Any]) -> tuple[str, Any]:
+    """開一張新草圖 → draw(skm) → 退出「本次」草圖。回傳 (草圖名稱, draw 的回傳值)。
+
+    - 開始前若已在編輯其他草圖就拒絕（交易包裝已檢查一次，這裡再保險）。
+    - 只在目前編輯中的仍是本次草圖時才呼叫 InsertSketch 退出（它是切換操作，不能無條件呼叫）。
+    - draw 失敗時丟出例外，由交易包裝刪除本次草圖；退出草圖本身不會撤銷已畫的內容。
+    """
     model = doc()
-    _select_sketch_target(model, plane, face_point)
     skm = model.SketchManager
+    if _active_sketch(model) is not None:
+        raise UserError("SOLIDWORKS 目前正在編輯其他草圖，請先退出再試。")
+    before = set(_feature_names(model))
+    _select_sketch_target(model, plane, face_point)
     skm.InsertSketch(True)
+    ours = _active_sketch(model)
+    if ours is None:
+        raise OperationFailed("無法開始草圖：選到的面或基準面不能放草圖。")
+    error: BaseException | None = None
+    extra: Any = None
     skm.AddToDB = True  # 避免自動抓取/吸附造成尺寸偏移
     try:
-        draw(skm)
-    finally:
+        extra = draw(skm)
+        segs = _value(ours.GetSketchSegments) or ()
+        if not segs:
+            raise OperationFailed("草圖裡沒有任何圖元")
+    except Exception as e:  # noqa: BLE001
+        error = e
+    try:
         skm.AddToDB = False
-    skm.InsertSketch(True)  # 結束草圖
+    except Exception:  # noqa: BLE001
+        pass
+    current = _active_sketch(model)
+    if current is not None:
+        if _same(current, ours):
+            skm.InsertSketch(True)  # 退出本次草圖
+        elif error is None:
+            error = OperationFailed("目前編輯中的不是本次草圖，沒有自動退出，請在 SOLIDWORKS 檢查。")
+    if error is None and _active_sketch(model) is not None:
+        error = OperationFailed("無法退出本次草圖")
+    if error is not None:
+        raise error
     model.ClearSelection2(True)
-    name = model.FeatureByPositionReverse(0).Name
-    return name
+    feat = model.FeatureByPositionReverse(0)
+    if feat is None or feat.Name in before or feat.GetTypeName2() != "ProfileFeature":
+        raise OperationFailed("草圖沒有建立成功")
+    return feat.Name, extra
+
+
+def _sketch_to_model(skm: Any, sx: float, sy: float) -> tuple[float, float, float]:
+    """目前草圖座標 (m) → 模型座標 (m)。"""
+    mu = _value(sw().GetMathUtility)
+    inv = _method(skm.ActiveSketch.ModelToSketchTransform, "Inverse")
+    pt = _method(mu, "CreatePoint", VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [sx, sy, 0.0]))
+    pt = _method(pt, "MultiplyTransform", inv)
+    a = list(pt.ArrayData)
+    return a[0], a[1], a[2]
+
+
+def _select_in_sketch(model: Any, skm: Any, what: str, sx: float, sy: float, append: bool) -> None:
+    x, y, z = _sketch_to_model(skm, sx, sy)
+    if not model.Extension.SelectByID2("", what, x, y, z, append, 0, _nothing(), 0):
+        raise OperationFailed(f"選不到草圖{'點' if what == 'SKETCHPOINT' else '圖元'} ({sx / MM:g}, {sy / MM:g}) mm")
+
+
+def _fix_points(model: Any, skm: Any, points: list[tuple[float, float]]) -> None:
+    """把點（例如矩形中心、圓心）加上「固定」拘束，改寬度/直徑時位置不會跑掉。"""
+    for sx, sy in points:
+        model.ClearSelection2(True)
+        _select_in_sketch(model, skm, "SKETCHPOINT", sx, sy, False)
+        model.SketchAddConstraints("sgFIXED")
+    model.ClearSelection2(True)
+
+
+def _add_dims(model: Any, skm: Any, items: list[tuple[str, float, float, float, float, float]]) -> list[tuple[str, str]]:
+    """加驅動尺寸。items：(說明, 選取點 sx, sy, 文字位置 tx, ty, 預期系統值)，座標為草圖座標 (m)。
+    回傳 [(說明, 尺寸名稱如 D1)]。暫時關閉「建立尺寸時輸入數值」對話框，結束後還原。"""
+    app = sw()
+    old = app.GetUserPreferenceToggle(SW_INPUT_DIM_ON_CREATE)
+    app.SetUserPreferenceToggle(SW_INPUT_DIM_ON_CREATE, False)
+    out = []
+    try:
+        for label, sx, sy, tx, ty, expected in items:
+            model.ClearSelection2(True)
+            _select_in_sketch(model, skm, "SKETCHSEGMENT", sx, sy, False)
+            disp = model.AddDimension2(*_sketch_to_model(skm, tx, ty))
+            if disp is None:
+                raise OperationFailed(f"無法加上{label}尺寸（可改用 dimension=False 只畫圖形、不加尺寸）")
+            dim = disp.GetDimension2(0)
+            if abs(dim.SystemValue - expected) > 1e-7:
+                raise OperationFailed(f"{label}尺寸量到 {dim.SystemValue / MM:g} mm，預期 {expected / MM:g} mm，可能選錯圖元")
+            out.append((label, dim.Name))
+    finally:
+        app.SetUserPreferenceToggle(SW_INPUT_DIM_ON_CREATE, old)
+        model.ClearSelection2(True)
+    return out
+
+
+def _sketch_status(skm: Any) -> int:
+    try:
+        return int(_value(skm.ActiveSketch.GetConstrainedStatus))
+    except Exception:  # noqa: BLE001
+        return 1
+
+
+def _check_status(skm: Any) -> str:
+    st = _sketch_status(skm)
+    if st in SKETCH_STATUS_BAD:
+        raise OperationFailed(f"草圖{SKETCH_STATUS[st]}，已撤回")
+    return SKETCH_STATUS.get(st, "未知")
+
+
+def _dims_text(sketch: str, dims: list[tuple[str, str]], status: str) -> str:
+    if not dims:
+        return ""
+    parts = "、".join(f"{label} {name}@{sketch}" for label, name in dims)
+    return f"\n驅動尺寸：{parts}（可用 set_dimension 修改）；草圖狀態：{status}"
 
 
 def _select_sketch(model: Any, sketch_name: str | None) -> str:
+    doc()  # 交易中會確認目標文件沒被切換
     model.ClearSelection2(True)
     if sketch_name:
         feat = model.FeatureByName(sketch_name)
         if feat is None:
-            raise RuntimeError(f"找不到草圖 {sketch_name}")
+            raise UserError(f"找不到草圖 {sketch_name}")
     else:
         feat = model.FeatureByPositionReverse(0)
         if feat.GetTypeName2() != "ProfileFeature":
-            raise RuntimeError("最後一個特徵不是草圖，請指定 sketch_name。")
+            raise UserError("最後一個特徵不是草圖，請指定 sketch_name。")
     feat.Select2(False, 0)
     return feat.Name
 
@@ -208,7 +740,7 @@ def _try_calls(obj: Any, candidates: list[tuple[str, tuple[Any, ...]]]) -> Any:
             if e.hresult not in _SIGNATURE_ERRORS:
                 raise
             errors.append(f"{name}: {e.strerror}")
-    raise RuntimeError("這版 SOLIDWORKS 不接受任何已知的呼叫方式：" + "; ".join(errors))
+    raise UserError("這版 SOLIDWORKS 不接受任何已知的呼叫方式：" + "; ".join(errors))
 
 
 def _select_data(model: Any, mark: int) -> Any:
@@ -226,7 +758,7 @@ def _new_feature(model: Any, before: str, what: str) -> Any:
     """給回傳 void 的 API（例如薄殼）用：比較前後最後一個特徵判斷有沒有成功。"""
     feat = model.FeatureByPositionReverse(0)
     if feat is None or feat.Name == before:
-        raise RuntimeError(f"{what}失敗：沒有產生新特徵。")
+        raise UserError(f"{what}失敗：沒有產生新特徵。")
     return feat
 
 
@@ -245,7 +777,7 @@ def _select_plane(model: Any, plane: str, append: bool, mark: int) -> None:
     if key not in PLANE_INDEX:
         raise ValueError("plane 必須是 front / top / right")
     if not _ref_planes(model)[PLANE_INDEX[key]].Select2(append, mark):
-        raise RuntimeError(f"無法選取基準面 {plane}")
+        raise UserError(f"無法選取基準面 {plane}")
 
 
 def _axis_feature(model: Any, axis: str) -> Any:
@@ -262,7 +794,7 @@ def _axis_feature(model: Any, axis: str) -> Any:
     _select_plane(model, p1, False, 0)
     _select_plane(model, p2, True, 0)
     if not model.InsertAxis2(True):
-        raise RuntimeError(f"無法建立 {key.upper()} 參考軸")
+        raise UserError(f"無法建立 {key.upper()} 參考軸")
     feat = model.FeatureByPositionReverse(0)
     try:
         feat.Name = name
@@ -279,7 +811,7 @@ def _select_direction(model: Any, direction: str | list[float], mark: int, appen
         return f"{direction.upper()} 軸"
     x, y, z = (v * MM for v in direction)
     if not model.Extension.SelectByID2("", "EDGE", x, y, z, append, mark, _nothing(), 0):
-        raise RuntimeError(f"在 {direction} mm 找不到邊。")
+        raise UserError(f"在 {direction} mm 找不到邊。")
     return f"邊 @ {direction}"
 
 
@@ -289,7 +821,7 @@ def _resolve_features(model: Any, features: list[str] | None) -> list[str]:
         return list(features)
     feat = model.FeatureByPositionReverse(0)
     if feat is None or feat.GetTypeName2() in ("ProfileFeature", "RefAxis", "RefPlane"):
-        raise RuntimeError("請用 features 指定要複製的特徵名稱（可先用 get_model_info 查）。")
+        raise UserError("請用 features 指定要複製的特徵名稱（可先用 get_model_info 查）。")
     return [feat.Name]
 
 
@@ -299,7 +831,7 @@ def _select_features(model: Any, features: list[str] | None, mark: int, append: 
     for i, n in enumerate(names):
         feat = model.FeatureByName(n)
         if feat is None:
-            raise RuntimeError(f"找不到特徵 {n}")
+            raise UserError(f"找不到特徵 {n}")
         feat.Select2(append or i > 0, mark)
     return names
 
@@ -389,14 +921,14 @@ def _select_edges(
     count = 0
     for x, y, z in edge_points or []:
         if not model.Extension.SelectByID2("", "EDGE", x * MM, y * MM, z * MM, count > 0, mark, _nothing(), 0):
-            raise RuntimeError(f"在 {[x, y, z]} mm 找不到邊。")
+            raise UserError(f"在 {[x, y, z]} mm 找不到邊。")
         count += 1
     if edges or edge_ids:
         all_edges = _all_edges(model)
         chosen: list[Any] = []
         for i in edge_ids or []:
             if not 0 <= i < len(all_edges):
-                raise RuntimeError(f"邊編號 {i} 超出範圍（共 {len(all_edges)} 條），請重新 list_edges。")
+                raise UserError(f"邊編號 {i} 超出範圍（共 {len(all_edges)} 條），請重新 list_edges。")
             chosen.append(all_edges[i])
         if edges:
             chosen += [e for e in all_edges if _edge_matches(_edge_info(e), edges)]
@@ -405,7 +937,7 @@ def _select_edges(
             if e.Select4(count > 0, sd):
                 count += 1
     if count == 0:
-        raise RuntimeError("沒有選到任何邊。請給 edge_points、edges 條件或 edge_ids（可先用 list_edges 查看）。")
+        raise UserError("沒有選到任何邊。請給 edge_points、edges 條件或 edge_ids（可先用 list_edges 查看）。")
     return count
 
 
@@ -414,13 +946,19 @@ def _select_edges(
 # ==========================================================================
 
 
-@com_tool
+@com_tool("read")
 def connect() -> str:
-    """連線（或啟動）SOLIDWORKS，回報版本與目前文件。"""
+    """連線（或啟動）SOLIDWORKS，回報版本、目前文件、尺寸類型對照與是否處於停止狀態。"""
     app = sw()
     model = app.ActiveDoc
     title = model.GetTitle() if model is not None else "(無)"
-    msg = f"已連線 SOLIDWORKS {app.RevisionNumber()}；目前文件：{title}；MCP 伺服器版本 {VERSION}"
+    types, source = dim_type_map()
+    kinds = "、".join(f"{DIM_KIND_ZH[k]}={v}" for v, k in sorted(types.items()))
+    msg = (f"已連線 SOLIDWORKS {app.RevisionNumber()}；目前文件：{title}；MCP 伺服器版本 {VERSION}\n"
+           f"尺寸類型對照（{source}）：{kinds}")
+    h = halted()
+    if h:
+        msg += "\n⚠ 建模目前是停止狀態（之前自動復原失敗）：\n" + h + "使用者確認模型沒問題後，呼叫 resume_modeling 解除。"
     try:  # 順便看有沒有新版，網路不通就略過
         _, latest, newer = updater.check(timeout=3)
         if newer:
@@ -430,33 +968,42 @@ def connect() -> str:
     return msg
 
 
-@com_tool
+@com_tool("read")
+def resume_modeling() -> str:
+    """解除「建模停止」狀態。只有在自動復原失敗、使用者已在 SOLIDWORKS 檢查並確認模型沒問題後，
+    由使用者明確要求時才呼叫；AI 不可以自己決定解除。"""
+    h = halted()
+    clear_halt()
+    return "已解除停止狀態，可以繼續建模。" if h else "目前不是停止狀態。"
+
+
+@com_tool("doc")
 def new_part(template_path: str = "") -> str:
     """建立新零件。template_path 留空則使用 SOLIDWORKS 預設零件範本。"""
     app = sw()
     template = template_path or app.GetUserPreferenceStringValue(SW_DEFAULT_TEMPLATE_PART)
     if not template:
-        raise RuntimeError("找不到預設零件範本，請在 SOLIDWORKS 選項 > 預設範本 設定，或傳入 template_path。")
+        raise UserError("找不到預設零件範本，請在 SOLIDWORKS 選項 > 預設範本 設定，或傳入 template_path。")
     model = app.NewDocument(template, 0, 0, 0)
     if model is None:
-        raise RuntimeError(f"無法用範本建立零件：{template}")
+        raise OperationFailed(f"無法用範本建立零件：{template}")
     return f"已建立新零件：{model.GetTitle()}"
 
 
-@com_tool
+@com_tool("doc")
 def open_document(path: str) -> str:
     """開啟既有的 .sldprt / .sldasm / .slddrw 檔案。"""
     ext = os.path.splitext(path)[1].lower()
     doc_type = {".sldprt": SW_DOC_PART, ".sldasm": SW_DOC_ASSEMBLY, ".slddrw": SW_DOC_DRAWING}.get(ext)
     if doc_type is None:
-        raise ValueError("只支援 .sldprt / .sldasm / .slddrw")
+        raise UserError("只支援 .sldprt / .sldasm / .slddrw")
     model = sw().OpenDoc(path, doc_type)
     if model is None:
-        raise RuntimeError(f"無法開啟 {path}")
+        raise OperationFailed(f"無法開啟 {path}")
     return f"已開啟：{model.GetTitle()}"
 
 
-@com_tool
+@com_tool()
 def sketch_rectangle(
     width: float,
     height: float,
@@ -464,54 +1011,98 @@ def sketch_rectangle(
     center_y: float = 0,
     plane: str = "front",
     face_point: list[float] | None = None,
+    dimension: bool = True,
 ) -> str:
     """在基準面 (front/top/right) 或模型面上畫一個中心矩形草圖（mm）。
     face_point=[x,y,z] (mm) 若有給，會在該點所在的模型面上畫草圖，忽略 plane。
-    回傳草圖名稱，可接著呼叫 extrude 或 cut_extrude。"""
+    dimension=True（預設）會加上「寬度」「高度」兩個驅動尺寸並固定矩形中心，
+    之後可用 set_dimension 改寬高，矩形以中心對稱變化、不會偏移。
+    回傳草圖名稱與尺寸名稱，可接著呼叫 extrude 或 cut_extrude（請把草圖名稱傳給 sketch_name）。"""
+    w, h = _positive("width", width) * MM, _positive("height", height) * MM
+    cx, cy = _finite("center_x", center_x) * MM, _finite("center_y", center_y) * MM
+    _plane_or_face(plane, face_point)
 
-    def draw(skm: Any) -> None:
-        cx, cy = center_x * MM, center_y * MM
-        skm.CreateCenterRectangle(cx, cy, 0, cx + width * MM / 2, cy + height * MM / 2, 0)
+    def draw(skm: Any) -> Any:
+        _need(skm.CreateCenterRectangle(cx, cy, 0, cx + w / 2, cy + h / 2, 0), "畫矩形")
+        if not dimension:
+            return [], ""
+        model = doc()
+        _fix_points(model, skm, [(cx, cy)])
+        dims = _add_dims(model, skm, [
+            ("寬度", cx, cy + h / 2, cx, cy + h / 2 + max(h, w) * 0.15, w),
+            ("高度", cx + w / 2, cy, cx + w / 2 + max(h, w) * 0.15, cy, h),
+        ])
+        return dims, _check_status(skm)
 
-    name = _sketch(plane, face_point, draw)
-    return f"已建立矩形草圖 {name}（{width} x {height} mm，中心 {center_x},{center_y}）"
+    name, (dims, status) = _sketch(plane, face_point, draw)
+    return (f"已建立矩形草圖 {name}（{width} x {height} mm，中心 {center_x},{center_y}）"
+            + _dims_text(name, dims, status))
 
 
-@com_tool
+@com_tool()
 def sketch_circle(
     diameter: float,
     center_x: float = 0,
     center_y: float = 0,
     plane: str = "front",
     face_point: list[float] | None = None,
+    dimension: bool = True,
 ) -> str:
-    """在基準面或模型面上畫圓形草圖（mm）。用法同 sketch_rectangle。"""
+    """在基準面或模型面上畫圓形草圖（mm）。用法同 sketch_rectangle；
+    dimension=True 會加上「直徑」驅動尺寸並固定圓心。"""
+    r = _positive("diameter", diameter) * MM / 2
+    cx, cy = _finite("center_x", center_x) * MM, _finite("center_y", center_y) * MM
+    _plane_or_face(plane, face_point)
 
-    def draw(skm: Any) -> None:
-        skm.CreateCircleByRadius(center_x * MM, center_y * MM, 0, diameter * MM / 2)
+    def draw(skm: Any) -> Any:
+        _need(skm.CreateCircleByRadius(cx, cy, 0, r), "畫圓")
+        if not dimension:
+            return [], ""
+        model = doc()
+        _fix_points(model, skm, [(cx, cy)])
+        dims = _add_dims(model, skm, [("直徑", cx + r, cy, cx + r * 1.6, cy + r * 1.6, 2 * r)])
+        return dims, _check_status(skm)
 
-    name = _sketch(plane, face_point, draw)
-    return f"已建立圓形草圖 {name}（直徑 {diameter} mm，中心 {center_x},{center_y}）"
+    name, (dims, status) = _sketch(plane, face_point, draw)
+    return f"已建立圓形草圖 {name}（直徑 {diameter} mm，中心 {center_x},{center_y}）" + _dims_text(name, dims, status)
 
 
-@com_tool
+@com_tool()
 def sketch_circles(
     diameter: float,
     centers: list[list[float]],
     plane: str = "front",
     face_point: list[float] | None = None,
+    dimension: bool = True,
 ) -> str:
-    """在同一張草圖畫多個相同直徑的圓（例如一次畫 4 個安裝孔）。centers=[[x1,y1],[x2,y2],...] mm。"""
+    """在同一張草圖畫多個相同直徑的圓（例如一次畫 4 個安裝孔）。centers=[[x1,y1],[x2,y2],...] mm。
+    dimension=True 會固定所有圓心、所有圓加「相等」拘束，並在第一個圓加一個「直徑」驅動尺寸（改它全部一起變）。"""
+    r = _positive("diameter", diameter) * MM / 2
+    pts = [(x * MM, y * MM) for x, y in _points("centers", centers, 2)]
+    _plane_or_face(plane, face_point)
 
-    def draw(skm: Any) -> None:
-        for cx, cy in centers:
-            skm.CreateCircleByRadius(cx * MM, cy * MM, 0, diameter * MM / 2)
+    def draw(skm: Any) -> Any:
+        for cx, cy in pts:
+            _need(skm.CreateCircleByRadius(cx, cy, 0, r), "畫圓")
+        if not dimension:
+            return [], ""
+        model = doc()
+        _fix_points(model, skm, pts)
+        if len(pts) > 1:
+            model.ClearSelection2(True)
+            for i, (cx, cy) in enumerate(pts):
+                _select_in_sketch(model, skm, "SKETCHSEGMENT", cx + r, cy, i > 0)
+            model.SketchAddConstraints("sgSAMELENGTH")
+            model.ClearSelection2(True)
+        cx, cy = pts[0]
+        dims = _add_dims(model, skm, [("直徑", cx + r, cy, cx + r * 1.6, cy + r * 1.6, 2 * r)])
+        return dims, _check_status(skm)
 
-    name = _sketch(plane, face_point, draw)
-    return f"已建立草圖 {name}，含 {len(centers)} 個直徑 {diameter} mm 的圓"
+    name, (dims, status) = _sketch(plane, face_point, draw)
+    return f"已建立草圖 {name}，含 {len(pts)} 個直徑 {diameter} mm 的圓" + _dims_text(name, dims, status)
 
 
-@com_tool
+@com_tool()
 def sketch_polygon(
     points: list[list[float]],
     plane: str = "front",
@@ -519,63 +1110,109 @@ def sketch_polygon(
 ) -> str:
     """用折線畫封閉輪廓（自動首尾相連）。points=[[x1,y1],[x2,y2],...] mm，至少 3 點。
     適合 L 形、T 形、梯形等外形。"""
-    if len(points) < 3:
-        raise ValueError("至少需要 3 個點")
+    pts = _points("points", points, 2, minimum=3)
+    _check_polyline(pts + [pts[0]], "points")
+    _plane_or_face(plane, face_point)
 
     def draw(skm: Any) -> None:
-        pts = points + [points[0]]
-        for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
-            skm.CreateLine(x1 * MM, y1 * MM, 0, x2 * MM, y2 * MM, 0)
+        loop = pts + [pts[0]]
+        for (x1, y1), (x2, y2) in zip(loop, loop[1:]):
+            _need(skm.CreateLine(x1 * MM, y1 * MM, 0, x2 * MM, y2 * MM, 0), "畫線")
 
-    name = _sketch(plane, face_point, draw)
-    return f"已建立多邊形草圖 {name}（{len(points)} 點）"
+    name, _ = _sketch(plane, face_point, draw)
+    return f"已建立多邊形草圖 {name}（{len(pts)} 點）"
+
+
+def _check_polyline(pts: list[list[float]], name: str) -> None:
+    for i, (a, b) in enumerate(zip(pts, pts[1:])):
+        if math.dist(a, b) < 1e-6:
+            raise UserError(f"{name} 第 {i} 段長度為 0（相鄰兩點重複）：{a}")
+
+
+_SEGMENT_ARGS = {"line": 4, "centerline": 4, "arc": 6, "circle": 3, "rectangle": 4, "slot": 5}
+
+
+def _validate_segment(i: int, seg: Any) -> None:
+    """在畫任何東西之前檢查每個圖元的格式與數值。"""
+    if not isinstance(seg, dict):
+        raise UserError(f"segments[{i}] 必須是物件，例如 {{\"line\": [x1,y1,x2,y2]}}")
+    kinds = [k for k in seg if k in _SEGMENT_ARGS or k in ("ellipse", "polyline")]
+    extras = [k for k in seg if k not in kinds and k not in ("ccw", "closed")]
+    if len(kinds) != 1 or extras:
+        raise UserError(f"segments[{i}] 只能有一種圖元：{seg}")
+    kind = kinds[0]
+    where = f"segments[{i}].{kind}"
+    if kind == "polyline":
+        pts = _points(where, seg[kind], 2, minimum=2)
+        _check_polyline(pts + ([pts[0]] if seg.get("closed") else []), where)
+        return
+    vals = seg[kind]
+    n = _SEGMENT_ARGS.get(kind)
+    if kind == "ellipse":
+        if not isinstance(vals, (list, tuple)) or len(vals) not in (4, 5):
+            raise UserError(f"{where} 需要 [cx,cy,major,minor] 或 [cx,cy,major,minor,angle]")
+        vals = [_finite(where, v) for v in vals]
+        if vals[2] <= 0 or vals[3] <= 0:
+            raise UserError(f"{where} 長短軸必須大於 0")
+        return
+    vals = _point(where, vals, n)
+    if kind in ("line", "centerline") and math.dist(vals[:2], vals[2:]) < 1e-6:
+        raise UserError(f"{where} 長度為 0")
+    if kind == "circle" and vals[2] <= 0:
+        raise UserError(f"{where} 直徑必須大於 0")
+    if kind == "rectangle" and (vals[2] <= 0 or vals[3] <= 0):
+        raise UserError(f"{where} 寬高必須大於 0")
+    if kind == "slot" and (vals[4] <= 0 or math.dist(vals[:2], vals[2:4]) < 1e-6):
+        raise UserError(f"{where} 槽寬必須大於 0，兩端中心不能重合")
+    if kind == "arc":
+        r1, r2 = math.dist(vals[:2], vals[2:4]), math.dist(vals[:2], vals[4:])
+        if r1 < 1e-6 or abs(r1 - r2) > max(1e-3, r1 * 1e-3):
+            raise UserError(f"{where} 起點與終點到圓心的距離必須相同且大於 0（{r1:g} / {r2:g}）")
 
 
 def _draw_segment(skm: Any, seg: dict[str, Any]) -> None:
-    if len(seg) != 1 and not ("arc" in seg or "polyline" in seg):
-        raise ValueError(f"每個元素只能有一種圖元：{seg}")
     m = MM
     if "line" in seg:
         x1, y1, x2, y2 = seg["line"]
-        skm.CreateLine(x1 * m, y1 * m, 0, x2 * m, y2 * m, 0)
+        _need(skm.CreateLine(x1 * m, y1 * m, 0, x2 * m, y2 * m, 0), "畫線")
     elif "centerline" in seg:
         x1, y1, x2, y2 = seg["centerline"]
-        skm.CreateCenterLine(x1 * m, y1 * m, 0, x2 * m, y2 * m, 0)
+        _need(skm.CreateCenterLine(x1 * m, y1 * m, 0, x2 * m, y2 * m, 0), "畫中心線")
     elif "arc" in seg:
         cx, cy, x1, y1, x2, y2 = seg["arc"]
         direction = 1 if seg.get("ccw", True) else -1
-        skm.CreateArc(cx * m, cy * m, 0, x1 * m, y1 * m, 0, x2 * m, y2 * m, 0, direction)
+        _need(skm.CreateArc(cx * m, cy * m, 0, x1 * m, y1 * m, 0, x2 * m, y2 * m, 0, direction), "畫圓弧")
     elif "circle" in seg:
         cx, cy, d = seg["circle"]
-        skm.CreateCircleByRadius(cx * m, cy * m, 0, d * m / 2)
+        _need(skm.CreateCircleByRadius(cx * m, cy * m, 0, d * m / 2), "畫圓")
     elif "rectangle" in seg:
         cx, cy, w, h = seg["rectangle"]
-        skm.CreateCenterRectangle(cx * m, cy * m, 0, (cx + w / 2) * m, (cy + h / 2) * m, 0)
+        _need(skm.CreateCenterRectangle(cx * m, cy * m, 0, (cx + w / 2) * m, (cy + h / 2) * m, 0), "畫矩形")
     elif "ellipse" in seg:
         vals = list(seg["ellipse"]) + [0]
         cx, cy, major, minor, ang = vals[:5]
         c, s = math.cos(ang * DEG), math.sin(ang * DEG)
         a, b = major / 2, minor / 2
-        skm.CreateEllipse(
+        _need(skm.CreateEllipse(
             cx * m, cy * m, 0,
             (cx + a * c) * m, (cy + a * s) * m, 0,
             (cx - b * s) * m, (cy + b * c) * m, 0,
-        )
+        ), "畫橢圓")
     elif "slot" in seg:
         x1, y1, x2, y2, width = seg["slot"]
         # swSketchSlotCreationType_Line=0, swSketchSlotLengthType_CenterCenter=0
-        skm.CreateSketchSlot(0, 0, width * m, x1 * m, y1 * m, 0, x2 * m, y2 * m, 0, 0, 0, 0, 1, False)
+        _need(skm.CreateSketchSlot(0, 0, width * m, x1 * m, y1 * m, 0, x2 * m, y2 * m, 0, 0, 0, 0, 1, False), "畫槽口")
     elif "polyline" in seg:
         pts = [list(p) for p in seg["polyline"]]
         if seg.get("closed", False):
             pts.append(pts[0])
         for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
-            skm.CreateLine(x1 * m, y1 * m, 0, x2 * m, y2 * m, 0)
+            _need(skm.CreateLine(x1 * m, y1 * m, 0, x2 * m, y2 * m, 0), "畫線")
     else:
-        raise ValueError(f"不支援的圖元：{seg}")
+        raise UserError(f"不支援的圖元：{seg}")
 
 
-@com_tool
+@com_tool()
 def sketch_profile(
     segments: list[dict[str, Any]],
     plane: str = "front",
@@ -591,17 +1228,22 @@ def sketch_profile(
       {"ellipse": [cx,cy,major,minor,angle_deg]}    major/minor 是全長
       {"slot": [x1,y1,x2,y2,width]}                 直槽口，(x1,y1)(x2,y2) 是兩端圓心
       {"polyline": [[x,y],...], "closed": false}
-    封閉輪廓的端點要剛好接上（同一座標）。"""
+    封閉輪廓的端點要剛好接上（同一座標）。任何一個圖元格式錯誤，整張草圖都不會畫。"""
+    if not isinstance(segments, list) or not segments:
+        raise UserError("segments 至少要一個圖元")
+    for i, seg in enumerate(segments):
+        _validate_segment(i, seg)
+    _plane_or_face(plane, face_point)
 
     def draw(skm: Any) -> None:
         for seg in segments:
             _draw_segment(skm, seg)
 
-    name = _sketch(plane, face_point, draw)
+    name, _ = _sketch(plane, face_point, draw)
     return f"已建立草圖 {name}（{len(segments)} 個圖元）"
 
 
-@com_tool
+@com_tool()
 def sketch_slot(
     x1: float,
     y1: float,
@@ -612,11 +1254,14 @@ def sketch_slot(
     face_point: list[float] | None = None,
 ) -> str:
     """畫直槽口（腰形孔）。(x1,y1)、(x2,y2) 為兩端圓弧中心 (mm)，width 為槽寬。"""
-    name = _sketch(plane, face_point, lambda skm: _draw_segment(skm, {"slot": [x1, y1, x2, y2, width]}))
+    seg = {"slot": [x1, y1, x2, y2, width]}
+    _validate_segment(0, seg)
+    _plane_or_face(plane, face_point)
+    name, _ = _sketch(plane, face_point, lambda skm: _draw_segment(skm, seg))
     return f"已建立槽口草圖 {name}（寬 {width} mm，中心距 {math.dist((x1, y1), (x2, y2)):.2f} mm）"
 
 
-@com_tool
+@com_tool()
 def sketch_ellipse(
     major: float,
     minor: float,
@@ -628,11 +1273,17 @@ def sketch_ellipse(
 ) -> str:
     """畫橢圓。major/minor 為長軸/短軸全長 (mm)，angle 為長軸與草圖 X 軸夾角（度）。"""
     seg = {"ellipse": [center_x, center_y, major, minor, angle]}
-    name = _sketch(plane, face_point, lambda skm: _draw_segment(skm, seg))
+    _validate_segment(0, seg)
+    _plane_or_face(plane, face_point)
+    name, _ = _sketch(plane, face_point, lambda skm: _draw_segment(skm, seg))
     return f"已建立橢圓草圖 {name}（{major} x {minor} mm）"
 
 
-@com_tool
+# FeatureExtrusion2 / FeatureCut4 / FeatureExtrusionThin2 的前三個參數是 (Sd, Flip, Dir)：
+#   Sd   = True 單一方向
+#   Flip = 除料時「反轉除料側」（切掉輪廓外側），伸長填料用不到 → 一律 False
+#   Dir  = 反轉伸長/除料方向 → 這才是 reverse
+@com_tool()
 def extrude(
     depth: float,
     sketch_name: str = "",
@@ -641,47 +1292,55 @@ def extrude(
     draft_angle: float = 0,
 ) -> str:
     """把草圖伸長成實體（伸長填料/基材）。depth 單位 mm。
-    sketch_name 留空則使用最後建立的草圖。mid_plane=True 為兩側對稱伸長。"""
+    sketch_name 留空則使用最後建立的草圖（建議明確傳入草圖名稱）。
+    reverse=True 往草圖平面法向的反方向伸長；mid_plane=True 為兩側對稱伸長。"""
+    d = _positive("depth", depth)
+    draft = _finite("draft_angle", draft_angle)
+    if not -89 < draft < 89:
+        raise UserError("draft_angle 必須在 -89° 到 89° 之間")
     model = doc()
     name = _select_sketch(model, sketch_name or None)
     end = END_MIDPLANE if mid_plane else END_BLIND
     feat = model.FeatureManager.FeatureExtrusion2(
-        True, reverse, False, end, 0, depth * MM, 0,
-        draft_angle != 0, False, False, False, draft_angle * 3.141592653589793 / 180, 0,
+        True, False, reverse, end, 0, d * MM, 0,
+        draft != 0, False, False, False, draft * DEG, 0,
         False, False, False, False,
         True, True, True,
         0, 0, False,
     )
     if feat is None:
-        raise RuntimeError("伸長失敗：請確認草圖是封閉輪廓。")
-    return f"已用 {name} 伸長 {depth} mm → 特徵 {feat.Name}"
+        raise OperationFailed("伸長失敗：請確認草圖是封閉輪廓。")
+    way = "兩側對稱" if mid_plane else ("反向" if reverse else "正向")
+    return f"已用 {name} {way}伸長 {depth} mm → 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool()
 def cut_extrude(
     depth: float = 0,
     through_all: bool = False,
     sketch_name: str = "",
     reverse: bool = False,
 ) -> str:
-    """用草圖做伸長除料（挖孔、開槽）。through_all=True 為完全貫穿，否則依 depth (mm)。
-    若方向不對導致失敗，可試 reverse=True。"""
+    """用草圖做伸長除料（挖孔、開槽），切掉輪廓「內側」。through_all=True 為完全貫穿，否則依 depth (mm)。
+    reverse=True 反轉除料方向（草圖在實體表面、要往另一側切時用）。"""
+    if not through_all:
+        _positive("depth", depth)
     model = doc()
     name = _select_sketch(model, sketch_name or None)
     end = END_THROUGH_ALL if through_all else END_BLIND
     feat = model.FeatureManager.FeatureCut4(
-        True, reverse, False, end, 0, depth * MM, 0,
+        True, False, reverse, end, 0, depth * MM, 0,
         False, False, False, False, 0, 0,
         False, False, False, False,
         False, True, True, True, True, False,
         0, 0, False, False,
     )
     if feat is None:
-        raise RuntimeError("除料失敗：可能方向錯誤（試 reverse=True）或草圖不在實體上。")
-    return f"已用 {name} 除料 → 特徵 {feat.Name}"
+        raise OperationFailed("除料失敗：可能方向錯誤（試 reverse=True）或草圖不在實體上。")
+    return f"已用 {name} {'反向' if reverse else '正向'}除料 → 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool()
 def fillet(
     radius: float,
     edge_points: list[list[float]] | None = None,
@@ -693,19 +1352,22 @@ def fillet(
     - edges：篩選條件，例如 "parallel_z"（所有垂直邊）、"z=20"（頂面 z=20 的所有邊）、
       "circle d=8"（直徑 8 的圓邊）、"line x>0"，多個條件用空白連接表示「且」
     - edge_ids：list_edges 列出的編號"""
+    r = _positive("radius", radius)
+    if edge_points:
+        _points("edge_points", edge_points, 3)
     model = doc()
     n = _select_edges(model, 1, edge_points, edges, edge_ids)
     feat = model.FeatureManager.FeatureFillet3(
-        195, radius * MM, 0, 0, 0, 0, 0,
+        195, r * MM, 0, 0, 0, 0, 0,
         _empty_array(), _empty_array(), _empty_array(), _empty_array(),
         _empty_array(), _empty_array(), _empty_array(),
     )
     if feat is None:
-        raise RuntimeError("圓角失敗：半徑可能太大或選取的邊不正確。")
+        raise OperationFailed("圓角失敗：半徑可能太大或選取的邊不正確。")
     return f"已建立 R{radius} 圓角（{n} 條邊）→ 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool()
 def chamfer(
     distance: float,
     angle: float = 45,
@@ -716,6 +1378,13 @@ def chamfer(
 ) -> str:
     """對邊做倒角（mm）。預設「距離-角度」：distance + angle（度，預設 45 → C 角）。
     給 distance2 則改用「距離-距離」不等邊倒角。選邊方式同 fillet。"""
+    _positive("distance", distance)
+    if distance2:
+        _positive("distance2", distance2)
+    elif not 0 < _finite("angle", angle) < 90:
+        raise UserError("angle 必須在 0° 到 90° 之間")
+    if edge_points:
+        _points("edge_points", edge_points, 3)
     model = doc()
     n = _select_edges(model, 0, edge_points, edges, edge_ids)
     # InsertFeatureChamfer(Options, ChamferType, Width, Angle, OtherDist, VertexDist1..3)
@@ -725,12 +1394,12 @@ def chamfer(
     else:
         feat = model.FeatureManager.InsertFeatureChamfer(4, 1, distance * MM, angle * DEG, 0, 0, 0, 0)
     if feat is None:
-        raise RuntimeError("倒角失敗：距離可能太大或選取的邊不正確。")
+        raise OperationFailed("倒角失敗：距離可能太大或選取的邊不正確。")
     size = f"{distance}x{distance2}" if distance2 else f"{distance} mm x {angle}°"
     return f"已建立倒角 {size}（{n} 條邊）→ 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool("read")
 def list_edges(edges: str = "all", limit: int = 80) -> str:
     """列出實體的邊：編號、類型、起點/終點/中點 (mm)、長度或直徑。
     編號可傳給 fillet/chamfer 的 edge_ids（模型改變後編號會變，要重新列）。
@@ -753,7 +1422,7 @@ def list_edges(edges: str = "all", limit: int = 80) -> str:
     return "\n".join([head] + rows)
 
 
-@com_tool
+@com_tool()
 def revolve(
     angle: float = 360,
     sketch_name: str = "",
@@ -764,22 +1433,25 @@ def revolve(
     """旋轉草圖成實體（旋轉填料），cut=True 為旋轉除料（例如車削溝槽）。
     草圖內需有一條中心線當旋轉軸（用 sketch_profile 的 centerline），輪廓不可跨過中心線。
     angle 單位為度；mid_plane=True 為兩側對稱。"""
+    a = _positive("angle", angle)
+    if a > 360:
+        raise UserError("angle 不能超過 360°")
     model = doc()
     name = _select_sketch(model, sketch_name or None)
     feat = model.FeatureManager.FeatureRevolve2(
         not mid_plane, True, False, cut, reverse, False,
         END_MIDPLANE if mid_plane else END_BLIND, 0,
-        angle * DEG, 0,
+        a * DEG, 0,
         False, False, 0, 0,
         0, 0, 0,
         True, True, True,
     )
     if feat is None:
-        raise RuntimeError("旋轉失敗：請確認草圖是封閉輪廓、含一條中心線，且輪廓沒有跨過中心線。")
+        raise OperationFailed("旋轉失敗：請確認草圖是封閉輪廓、含一條中心線，且輪廓沒有跨過中心線。")
     return f"已用 {name} 旋轉{'除料' if cut else ''} {angle}° → 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool()
 def extrude_thin(
     depth: float,
     thickness: float,
@@ -794,12 +1466,13 @@ def extrude_thin(
     side：one_side / other_side（壁長在輪廓另一側）/ mid_plane（壁厚兩側平分）。
     cap_ends=True 時封閉輪廓兩端加蓋（做出中空盒）。"""
     if side not in THIN_SIDE:
-        raise ValueError("side 必須是 one_side / other_side / mid_plane")
+        raise UserError("side 必須是 one_side / other_side / mid_plane")
+    _positive("depth", depth)
+    t = _positive("thickness", thickness) * MM
     model = doc()
     name = _select_sketch(model, sketch_name or None)
-    t = thickness * MM
     feat = model.FeatureManager.FeatureExtrusionThin2(
-        True, False, reverse,
+        True, False, reverse,  # Sd, Flip, Dir（本來就正確）
         END_MIDPLANE if mid_plane else END_BLIND, 0, depth * MM, 0,
         False, False, False, False, 0, 0,
         False, False, False, False,
@@ -811,11 +1484,11 @@ def extrude_thin(
         0, 0, False,  # T0 = 從草圖平面開始, StartOffset, FlipStartOffset
     )
     if feat is None:
-        raise RuntimeError("薄件伸長失敗：請確認草圖和壁厚。")
+        raise OperationFailed("薄件伸長失敗：請確認草圖和壁厚。")
     return f"已用 {name} 薄件伸長 {depth} mm、壁厚 {thickness} mm → 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool()
 def shell(
     thickness: float,
     face_points: list[list[float]] | None = None,
@@ -823,15 +1496,17 @@ def shell(
 ) -> str:
     """薄殼：把實體挖空成固定壁厚 (mm)。face_points=[[x,y,z], ...] 為要移除（開口）的面上的點，
     例如盒子頂面中心；不給則做成完全封閉的中空體。outward=True 壁厚往外長。"""
+    t = _positive("thickness", thickness)
+    pts = _points("face_points", face_points, 3) if face_points else []
     model = doc()
     model.ClearSelection2(True)
-    for i, (x, y, z) in enumerate(face_points or []):
+    for i, (x, y, z) in enumerate(pts):
         if not model.Extension.SelectByID2("", "FACE", x * MM, y * MM, z * MM, i > 0, 0, _nothing(), 0):
-            raise RuntimeError(f"在 {[x, y, z]} mm 找不到面。")
+            raise UserError(f"在 {[x, y, z]} mm 找不到面。")
     before = _last_feature_name(model)
-    model.InsertFeatureShell(thickness * MM, outward)  # 回傳 void，用特徵樹判斷成功與否
+    model.InsertFeatureShell(t * MM, outward)  # 回傳 void，用特徵樹判斷成功與否
     feat = _new_feature(model, before, "薄殼")
-    return f"已建立薄殼 壁厚 {thickness} mm（移除 {len(face_points or [])} 個面）→ 特徵 {feat.Name}"
+    return f"已建立薄殼 壁厚 {thickness} mm（移除 {len(pts)} 個面）→ 特徵 {feat.Name}"
 
 
 def _cut_on_face(
@@ -849,23 +1524,23 @@ def _cut_on_face(
     def draw(skm: Any) -> None:
         for x, y, z in positions:
             sx, sy = _model_to_sketch(skm, x, y, z)
-            skm.CreateCircleByRadius(sx, sy, 0, diameter * MM / 2)
+            _need(skm.CreateCircleByRadius(sx, sy, 0, diameter * MM / 2), "畫孔")
 
-    _sketch("front", face_point, draw)
-    _select_sketch(model, None)
+    sketch, _ = _sketch("front", face_point, draw)
+    _select_sketch(model, sketch)
     feat = model.FeatureManager.FeatureCut4(
-        True, reverse, False, END_THROUGH_ALL if through_all else END_BLIND, 0, depth * MM, 0,
+        True, False, reverse, END_THROUGH_ALL if through_all else END_BLIND, 0, depth * MM, 0,
         draft_deg != 0, False, False, False, draft_deg * DEG, 0,  # Ddir1=False → 拔模向內（越深越小）
         False, False, False, False,
         False, True, True, True, True, False,
         0, 0, False, False,
     )
     if feat is None:
-        raise RuntimeError("孔除料失敗：試 reverse=True，或確認孔位在該面上。")
+        raise OperationFailed("孔除料失敗：試 reverse=True，或確認孔位在該面上。")
     return feat.Name
 
 
-@com_tool
+@com_tool()
 def hole(
     diameter: float,
     positions: list[list[float]],
@@ -882,25 +1557,46 @@ def hole(
     沉頭孔（柱坑）：給 cbore_diameter + cbore_depth；錐坑：給 csk_diameter（+ csk_angle，預設 90°）。
     face_point：用來選面的點，要在同一面上但「不在任何孔或沉頭範圍內」；
     只有簡單孔時可省略（會用第一個孔位）。
+    所有參數會先檢查；任何一步失敗，這次建立的草圖與除料會全部撤回，原有模型不受影響。
     註：這是用草圖 + 除料做出來的孔，不是 Hole Wizard 特徵，但尺寸一樣可以用 set_dimension 改。"""
-    if not positions:
-        raise ValueError("positions 至少要一個孔位")
-    if (cbore_diameter or csk_diameter) and not face_point:
-        raise ValueError("做沉頭/錐坑時要給 face_point（面上不在孔範圍內的點），因為第一次除料後孔位的面就不見了。")
-    fp = face_point or positions[0]
-    made = [_cut_on_face(fp, positions, diameter, depth, depth == 0, reverse)]
-    if cbore_diameter:
-        if not cbore_depth:
-            raise ValueError("沉頭孔需要 cbore_depth")
-        made.append(_cut_on_face(fp, positions, cbore_diameter, cbore_depth, False, reverse))
-    if csk_diameter:
-        half = csk_angle / 2
-        csk_depth = (csk_diameter - diameter) / 2 / math.tan(half * DEG)
-        made.append(_cut_on_face(fp, positions, csk_diameter, csk_depth, False, reverse, draft_deg=half))
-    return f"已建立 {len(positions)} 個 Ø{diameter} 孔 → 特徵 {', '.join(made)}"
+    d = _positive("diameter", diameter)
+    pts = _points("positions", positions, 3)
+    dep = _non_negative("depth", depth)
+    cb_d, cb_dep = _non_negative("cbore_diameter", cbore_diameter), _non_negative("cbore_depth", cbore_depth)
+    cs_d, cs_a = _non_negative("csk_diameter", csk_diameter), _finite("csk_angle", csk_angle)
+    if cb_d and cs_d:
+        raise UserError("沉頭孔（cbore）和錐坑（csk）只能選一種")
+    if cb_dep and not cb_d:
+        raise UserError("給了 cbore_depth 卻沒有 cbore_diameter")
+    if cb_d:
+        if cb_d <= d:
+            raise UserError(f"cbore_diameter ({cb_d}) 必須大於孔徑 ({d})")
+        if not cb_dep:
+            raise UserError("沉頭孔需要 cbore_depth（大於 0）")
+        if dep and cb_dep >= dep:
+            raise UserError(f"cbore_depth ({cb_dep}) 必須小於孔深 depth ({dep})")
+    csk_depth = 0.0
+    if cs_d:
+        if cs_d <= d:
+            raise UserError(f"csk_diameter ({cs_d}) 必須大於孔徑 ({d})")
+        if not 0 < cs_a < 180:
+            raise UserError("csk_angle 必須在 0° 到 180° 之間")
+        csk_depth = (cs_d - d) / 2 / math.tan(cs_a / 2 * DEG)
+        if dep and csk_depth >= dep:
+            raise UserError(f"錐坑深度 {csk_depth:.2f} mm 超過孔深 depth ({dep})")
+    if (cb_d or cs_d) and not face_point:
+        raise UserError("做沉頭/錐坑時要給 face_point（面上不在孔範圍內的點），因為第一次除料後孔位的面就不見了。")
+    fp = _point("face_point", face_point, 3) if face_point else pts[0]
+
+    made = [_cut_on_face(fp, pts, d, dep, dep == 0, reverse)]
+    if cb_d:
+        made.append(_cut_on_face(fp, pts, cb_d, cb_dep, False, reverse))
+    if cs_d:
+        made.append(_cut_on_face(fp, pts, cs_d, csk_depth, False, reverse, draft_deg=cs_a / 2))
+    return f"已建立 {len(pts)} 個 Ø{diameter} 孔 → 特徵 {', '.join(made)}"
 
 
-@com_tool
+@com_tool()
 def linear_pattern(
     count: int,
     spacing: float,
@@ -916,6 +1612,16 @@ def linear_pattern(
     direction：'x' / 'y' / 'z'（模型軸），或 [x,y,z] 一條直線邊上的點。方向相反時設 reverse=True。
     count2 > 1 時做第二方向（direction2 / spacing2）。
     features：要複製的特徵名稱，例如 ["Cut-Extrude1"]；省略則用最後一個特徵。"""
+    count = _count("count", count, 2)
+    sp = _positive("spacing", spacing)
+    count2 = _count("count2", count2, 1)
+    sp2 = _positive("spacing2", spacing2) if count2 > 1 else 0
+    for nm, dv in (("direction", direction), ("direction2", direction2)):
+        if isinstance(dv, str):
+            if dv.lower() not in AXIS_PLANES:
+                raise UserError(f"{nm} 必須是 x / y / z 或邊上的點 [x,y,z]")
+        else:
+            _point(nm, dv, 3)
     model = doc()
     features = _resolve_features(model, features)
     model.ClearSelection2(True)
@@ -929,19 +1635,19 @@ def linear_pattern(
         _select_direction(model, direction2, 2, True)
     names = _select_features(model, features, 4)
     fm = model.FeatureManager
-    n2, s2 = (count2, spacing2 * MM) if count2 > 1 else (1, 0)
+    n2, s2 = (count2, sp2 * MM) if count2 > 1 else (1, 0)
     feat = _try_calls(fm, [
-        ("FeatureLinearPattern2", (count, spacing * MM, n2, s2, reverse, reverse2, "", "", False)),
-        ("FeatureLinearPattern5", (count, spacing * MM, n2, s2, reverse, reverse2, "", "",
+        ("FeatureLinearPattern2", (count, sp * MM, n2, s2, reverse, reverse2, "", "", False)),
+        ("FeatureLinearPattern5", (count, sp * MM, n2, s2, reverse, reverse2, "", "",
                                    False, False, False, False, False, False, True, 0, _nothing(),
                                    False, 0, _nothing(), False)),
     ])
     if feat is None:
-        raise RuntimeError("直線陣列失敗：檢查方向、間距或特徵名稱（可試 reverse=True）。")
+        raise OperationFailed("直線陣列失敗：檢查方向、間距或特徵名稱（可試 reverse=True）。")
     return f"已沿 {d1} 陣列 {names} x{count} 間距 {spacing} mm → 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool()
 def circular_pattern(
     count: int,
     axis: str | list[float] = "z",
@@ -952,6 +1658,15 @@ def circular_pattern(
     """環狀陣列。count 含原本那一個，在 total_angle（度，預設 360）內平均分布。
     axis：'x' / 'y' / 'z'（通過原點的模型軸），或 [x,y,z] 圓形邊上的點（繞該圓的中心軸）。
     features：要複製的特徵名稱；省略則用最後一個特徵。"""
+    count = _count("count", count, 2)
+    ta = _positive("total_angle", total_angle)
+    if ta > 360:
+        raise UserError("total_angle 不能超過 360°")
+    if isinstance(axis, str):
+        if axis.lower() not in AXIS_PLANES:
+            raise UserError("axis 必須是 x / y / z 或圓形邊上的點 [x,y,z]")
+    else:
+        _point("axis", axis, 3)
     model = doc()
     features = _resolve_features(model, features)
     if isinstance(axis, str):
@@ -960,19 +1675,19 @@ def circular_pattern(
     a = _select_direction(model, axis, 1, False)
     names = _select_features(model, features, 4)
     fm = model.FeatureManager
-    total = total_angle * DEG
-    step = total / count if abs(total_angle - 360) < 1e-6 else total / max(count - 1, 1)
+    total = ta * DEG
+    step = total / count if abs(ta - 360) < 1e-6 else total / max(count - 1, 1)
     feat = _try_calls(fm, [
         # (Number, Spacing, FlipDirection, DName, GeometryPattern, EqualSpacing, VaryInstance)
         ("FeatureCircularPattern4", (count, total, reverse, "", False, True, False)),
         ("FeatureCircularPattern2", (count, step, reverse, "", False)),
     ])
     if feat is None:
-        raise RuntimeError("環狀陣列失敗：檢查旋轉軸或特徵名稱。")
+        raise OperationFailed("環狀陣列失敗：檢查旋轉軸或特徵名稱。")
     return f"已繞 {a} 環狀陣列 {names} x{count}（{total_angle}°）→ 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool()
 def mirror(
     plane: str = "right",
     plane_face_point: list[float] | None = None,
@@ -981,12 +1696,14 @@ def mirror(
 ) -> str:
     """鏡射特徵或整個實體。plane：front / top / right 基準面，或 plane_face_point=[x,y,z] 用模型平面。
     features：要鏡射的特徵名稱；whole_body=True 則鏡射整個實體並合併（適合做對稱零件的另一半）。"""
+    if plane_face_point:
+        _point("plane_face_point", plane_face_point, 3)
     model = doc()
     model.ClearSelection2(True)
     if plane_face_point:
         x, y, z = (v * MM for v in plane_face_point)
         if not model.Extension.SelectByID2("", "FACE", x, y, z, False, 2, _nothing(), 0):
-            raise RuntimeError(f"在 {plane_face_point} mm 找不到面。")
+            raise UserError(f"在 {plane_face_point} mm 找不到面。")
     else:
         _select_plane(model, plane, False, 2)
     if whole_body:
@@ -1004,23 +1721,26 @@ def mirror(
         ("InsertMirrorFeature", (whole_body, False, whole_body, False)),
     ])
     if feat is None:
-        raise RuntimeError("鏡射失敗：檢查鏡射面或特徵名稱。")
+        raise OperationFailed("鏡射失敗：檢查鏡射面或特徵名稱。")
     return f"已鏡射 {what} → 特徵 {feat.Name}"
 
 
-@com_tool
+@com_tool("read")
 def get_model_info() -> str:
-    """列出目前文件的特徵樹與所有尺寸（名稱如 D1@草圖1，可用於 set_dimension）。"""
+    """列出目前文件的特徵樹與所有尺寸（名稱如 D1@草圖1，可用於 set_dimension）。
+    每個尺寸會標示類型：長度 (mm)、角度 (°)、整數（例如陣列數量）。"""
     model = doc()
     lines = [f"文件：{model.GetTitle()}", "特徵 / 尺寸："]
     feat = model.FirstFeature()
     while feat is not None:
-        lines.append(f"- {feat.Name} [{feat.GetTypeName2()}]")
+        code, warn = _feature_error(feat)
+        flag = f"  ⚠ {'警告' if warn else '錯誤'}碼 {code}" if code else ""
+        lines.append(f"- {feat.Name} [{feat.GetTypeName2()}]{flag}")
         disp = feat.GetFirstDisplayDimension()
         while disp is not None:
             dim = disp.GetDimension2(0)
-            val = dim.SystemValue
-            lines.append(f"    {dim.FullName} = {val / MM:.3f} mm (或 rad: {val:.4f})")
+            kind = dim_kind(dim)
+            lines.append(f"    {dim.FullName} = {fmt_dim(kind, dim.SystemValue)}（{DIM_KIND_ZH[kind]}）")
             disp = feat.GetNextDisplayDimension(disp)
         feat = feat.GetNextFeature()
     try:
@@ -1036,21 +1756,68 @@ def get_model_info() -> str:
     return "\n".join(lines)
 
 
-@com_tool
-def set_dimension(full_name: str, value: float, is_angle: bool = False) -> str:
+def _close(a: float, b: float) -> bool:
+    return abs(a - b) <= max(1e-9, abs(b) * 1e-7)
+
+
+@com_tool()
+def set_dimension(full_name: str, value: float, is_angle: bool | None = None) -> str:
     """修改尺寸並重建模型。full_name 例如 "D1@Boss-Extrude1" 或 "D1@伸長-填料1"
-    （請先用 get_model_info 查名稱）。value 為 mm；角度尺寸請設 is_angle=True 並傳度數。"""
+    （請先用 get_model_info 查名稱）。value 的單位由尺寸類型自動決定：
+    長度 → mm、角度 → 度、整數（例如陣列數量）→ 整數。不需要傳 is_angle（舊參數，只用來核對）。
+    改完會重建並確認數值已套用、沒有特徵出錯；失敗會自動改回原值並再重建確認。
+    若連還原都失敗，會停止後續建模指令並回報。"""
     model = doc()
     dim = model.Parameter(full_name)
     if dim is None:
-        raise RuntimeError(f"找不到尺寸 {full_name}，請先用 get_model_info 查名稱。")
+        raise UserError(f"找不到尺寸 {full_name}，請先用 get_model_info 查名稱。")
+    kind = dim_kind(dim)
+    if kind == "unknown":
+        raise UserError(f"{full_name} 的尺寸類型無法辨識，為避免用錯單位，沒有修改。")
+    if is_angle is not None and bool(is_angle) != (kind == "angle"):
+        raise UserError(
+            f"{full_name} 是{DIM_KIND_ZH[kind]}尺寸，與 is_angle={is_angle} 不符，沒有修改。"
+            "不用傳 is_angle，伺服器會依尺寸類型自動換算單位。"
+        )
+    new = dim_to_system(kind, value)
+    if kind == "length" and new <= 0:
+        raise UserError("長度尺寸必須大於 0")
+    if kind == "integer" and new < 1:
+        raise UserError("整數尺寸（例如陣列數量）至少要 1")
     old = dim.SystemValue
-    dim.SystemValue = value * 3.141592653589793 / 180 if is_angle else value * MM
-    model.EditRebuild3()
-    return f"{full_name}: 已改為 {value}{'°' if is_angle else ' mm'}（原系統值 {old}），已重建"
+    errors_before = _feature_errors(model)
+
+    dim.SystemValue = new
+    ok = model.EditRebuild3()
+    got = dim.SystemValue
+    problem = ""
+    if not ok:
+        problem = "重建失敗"
+    elif not _close(got, new):
+        problem = f"尺寸沒有套用（讀回 {fmt_dim(kind, got)}）"
+    else:
+        bad = _new_errors(errors_before, model)
+        if bad:
+            problem = f"重建後特徵出錯：{_fmt_errors(bad)}"
+    if not problem:
+        return f"{full_name}：{fmt_dim(kind, old)} → {fmt_dim(kind, got)}，已重建並確認沒有特徵出錯"
+
+    # 還原原值並再次重建確認
+    dim.SystemValue = old
+    ok2 = model.EditRebuild3()
+    back = dim.SystemValue
+    if ok2 and _close(back, old) and not _new_errors(errors_before, model):
+        raise OperationFailed(
+            f"{full_name} 改成 {fmt_dim(kind, new)} 時{problem}。"
+            f"已改回原值 {fmt_dim(kind, old)} 並重建確認，模型與修改前相同。"
+        )
+    reason = (f"{full_name} 改成 {fmt_dim(kind, new)} 時{problem}，還原原值 {fmt_dim(kind, old)} 也失敗"
+              f"（重建={'成功' if ok2 else '失敗'}，目前值 {fmt_dim(kind, back)}）")
+    set_halt(reason)
+    raise OperationFailed(reason + "。已停止後續建模指令，請在 SOLIDWORKS 檢查模型。")
 
 
-@com_tool
+@com_tool("save")
 def save_part(path: str) -> str:
     """儲存目前文件。副檔名決定格式：.sldprt / .step / .stp / .igs / .stl / .x_t / .pdf 等。
     例如 C:/CAD/block.sldprt 或 C:/CAD/block.step（匯出）。"""
@@ -1060,18 +1827,19 @@ def save_part(path: str) -> str:
         os.makedirs(folder, exist_ok=True)
     err = model.SaveAs3(path, 0, 1)  # swSaveAsOptions_Silent
     if err not in (0, None):
-        raise RuntimeError(f"存檔失敗，錯誤碼 {err}")
+        raise OperationFailed(f"存檔失敗，錯誤碼 {err}")
     return f"已存檔：{path}"
 
 
-@com_tool
+@com_tool("doc")
 def undo(steps: int = 1) -> str:
-    """復原最近的操作。"""
+    """復原最近的操作（SOLIDWORKS 的復原）。建模指令失敗時伺服器已經自動撤回，不需要再呼叫這個。"""
+    steps = _count("steps", steps, 1)
     doc().EditUndo2(steps)
     return f"已復原 {steps} 步"
 
 
-@com_tool
+@com_tool("read")
 def rebuild_and_zoom() -> str:
     """重建模型並縮放到適合視窗、切換為等角視圖。"""
     model = doc()
@@ -1081,9 +1849,9 @@ def rebuild_and_zoom() -> str:
     return "已重建並縮放"
 
 
-@com_tool
+@com_tool("save")
 def run_macro(macro_path: str, module_name: str, procedure_name: str = "main") -> str:
-    """執行既有的 SOLIDWORKS VBA 巨集 (.swp)，用於本伺服器尚未支援的功能。"""
+    """執行既有的 SOLIDWORKS VBA 巨集 (.swp)，用於本伺服器尚未支援的功能。巨集的修改不會自動撤回。"""
     ok = sw().RunMacro(macro_path, module_name, procedure_name)
     return "巨集執行完成" if ok else "巨集執行失敗（請確認路徑、模組與程序名稱）"
 
