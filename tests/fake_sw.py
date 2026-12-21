@@ -119,7 +119,8 @@ class FakeFeature:
 class FakeDim:
     def __init__(self, model: "FakeModel", name: str, kind: int, value: float) -> None:
         self.model, self.Name, self.FullName, self.kind, self._value = model, name, name, kind, value
-        self.refuse_values: set[float] = set()
+        self.refuse_values: set[float] = set()  # 設這些值時靜靜地不生效
+        self.raise_values: set[float] = set()  # 設這些值時丟例外（模擬 COM 錯誤）
 
     def GetType(self) -> int:  # noqa: N802
         return self.kind
@@ -131,6 +132,8 @@ class FakeDim:
     @SystemValue.setter
     def SystemValue(self, v: float) -> None:  # noqa: N802
         self.model.log.append(("set_dim", self.Name, v))
+        if v in self.raise_values:
+            raise RuntimeError("COM error while setting dimension")
         if v not in self.refuse_values:
             self._value = v
 

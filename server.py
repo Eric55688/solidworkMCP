@@ -364,6 +364,18 @@ def _new_errors(before: dict[str, int], model: Any) -> dict[str, int]:
     return {n: c for n, c in _feature_errors(model).items() if n not in before}
 
 
+def _rebuild_check(model: Any, errors_before: dict[str, int]) -> str:
+    """重建並確認。回傳空字串 = 成功；否則回傳問題說明。
+    模型原本就有出錯的特徵時，EditRebuild3 會一直回傳 False，這時只看有沒有「新」出錯的特徵。"""
+    ok = model.EditRebuild3()
+    bad = _new_errors(errors_before, model)
+    if bad:
+        return f"重建後特徵出錯：{_fmt_errors(bad)}"
+    if not ok and not errors_before:
+        return "重建失敗"
+    return ""
+
+
 def _active_sketch(model: Any) -> Any:
     try:
         return _value(model.SketchManager.ActiveSketch)
@@ -430,16 +442,15 @@ def _rollback(model: Any, snap: _Snapshot) -> str:
                     raise RuntimeError(f"無法刪除本次建立的 {name}")
                 removed.append(name)
         model.ClearSelection2(True)
-        model.EditRebuild3()
+        problem = _rebuild_check(model, snap.errors)
+        if problem:
+            raise RuntimeError(f"刪除本次特徵後{problem}")
         left = [n for n in _feature_names(model) if n not in snap.names]
         if left:
             raise RuntimeError(f"仍有本次建立的特徵沒刪掉：{left}")
         missing = snap.names - set(_feature_names(model))
         if missing:
             raise RuntimeError(f"原有特徵不見了：{sorted(missing)}")
-        bad = _new_errors(snap.errors, model)
-        if bad:
-            raise RuntimeError(f"復原後仍有特徵出錯：{_fmt_errors(bad)}")
         if removed:
             return f"已撤回本次建立的特徵 {removed}，模型回到這個指令之前的狀態。"
         return "這個指令沒有留下任何特徵，模型未變動。"
@@ -1787,34 +1798,47 @@ def set_dimension(full_name: str, value: float, is_angle: bool | None = None) ->
     old = dim.SystemValue
     errors_before = _feature_errors(model)
 
-    dim.SystemValue = new
-    ok = model.EditRebuild3()
-    got = dim.SystemValue
     problem = ""
-    if not ok:
-        problem = "重建失敗"
-    elif not _close(got, new):
-        problem = f"尺寸沒有套用（讀回 {fmt_dim(kind, got)}）"
-    else:
-        bad = _new_errors(errors_before, model)
-        if bad:
-            problem = f"重建後特徵出錯：{_fmt_errors(bad)}"
+    got = old
+    try:
+        dim.SystemValue = new
+        problem = _rebuild_check(model, errors_before)
+        got = dim.SystemValue
+        if not problem and not _close(got, new):
+            problem = f"尺寸沒有套用（讀回 {fmt_dim(kind, got)}）"
+    except Exception as e:  # noqa: BLE001  改值或重建時丟例外，也一定要走還原
+        problem = f"發生例外（{e}）"
     if not problem:
         return f"{full_name}：{fmt_dim(kind, old)} → {fmt_dim(kind, got)}，已重建並確認沒有特徵出錯"
 
-    # 還原原值並再次重建確認
-    dim.SystemValue = old
-    ok2 = model.EditRebuild3()
-    back = dim.SystemValue
-    if ok2 and _close(back, old) and not _new_errors(errors_before, model):
+    restored, detail = _restore_dimension(model, full_name, kind, old, errors_before)
+    if restored:
         raise OperationFailed(
             f"{full_name} 改成 {fmt_dim(kind, new)} 時{problem}。"
             f"已改回原值 {fmt_dim(kind, old)} 並重建確認，模型與修改前相同。"
         )
-    reason = (f"{full_name} 改成 {fmt_dim(kind, new)} 時{problem}，還原原值 {fmt_dim(kind, old)} 也失敗"
-              f"（重建={'成功' if ok2 else '失敗'}，目前值 {fmt_dim(kind, back)}）")
+    reason = f"{full_name} 改成 {fmt_dim(kind, new)} 時{problem}，還原原值 {fmt_dim(kind, old)} 也失敗（{detail}）"
     set_halt(reason)
     raise OperationFailed(reason + "。已停止後續建模指令，請在 SOLIDWORKS 檢查模型。")
+
+
+def _restore_dimension(model: Any, full_name: str, kind: str, old: float,
+                       errors_before: dict[str, int]) -> tuple[bool, str]:
+    """改回原值 → 重建 → 確認：重建成功、讀回原值、沒有新出錯的特徵。回傳 (是否還原成功, 說明)。"""
+    try:
+        dim = model.Parameter(full_name)  # 例外後舊的尺寸物件可能失效，重新取得
+        if dim is None:
+            return False, "找不到這個尺寸"
+        dim.SystemValue = old
+        problem = _rebuild_check(model, errors_before)
+        back = dim.SystemValue
+    except Exception as e:  # noqa: BLE001
+        return False, f"還原時發生例外：{e}"
+    if problem:
+        return False, f"{problem}，目前值 {fmt_dim(kind, back)}"
+    if not _close(back, old):
+        return False, f"讀回 {fmt_dim(kind, back)}，不是原值"
+    return True, ""
 
 
 @com_tool("save")

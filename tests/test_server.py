@@ -172,6 +172,80 @@ class SetDimensionRecoveryTests(Base):
         self.assertIsNone(server.halted())
 
 
+    def test_exception_while_setting_restores_original(self) -> None:
+        self.dim.raise_values.add(0.1)  # 設新值時 COM 丟例外
+        out = server.set_dimension("D1@Fillet1", 100)
+        self.assertIn("發生例外", out)
+        self.assertIn("已改回原值", out)
+        self.assertAlmostEqual(self.dim.SystemValue, 0.002)
+        self.assertIsNone(server.halted())
+
+    def test_exception_during_rebuild_restores_original(self) -> None:
+        calls = []
+        orig = self.model.rebuild_hook
+
+        def rebuild(model: fake_sw.FakeModel) -> bool:
+            calls.append(self.dim.SystemValue)
+            if len(calls) == 1:
+                raise RuntimeError("COM error during rebuild")
+            return orig(model)
+
+        self.model.rebuild_hook = rebuild
+        out = server.set_dimension("D1@Fillet1", 3)
+        self.assertIn("已改回原值", out)
+        self.assertAlmostEqual(self.dim.SystemValue, 0.002)
+        self.assertGreaterEqual(len(calls), 2)  # 還原後有再重建確認
+        self.assertIsNone(server.halted())
+
+    def test_restore_rebuild_failure_stops(self) -> None:
+        self.model.rebuild_hook = lambda model: False  # 改回原值後重建仍然失敗
+        out = server.set_dimension("D1@Fillet1", 3)
+        self.assertIn("還原原值", out)
+        self.assertIn("重建失敗", out)
+        self.assertIsNotNone(server.halted())
+
+    def test_exception_while_restoring_stops(self) -> None:
+        self.dim.raise_values.add(0.002)  # 改回原值時丟例外
+        out = server.set_dimension("D1@Fillet1", 100)
+        self.assertIn("還原時發生例外", out)
+        self.assertIsNotNone(server.halted())
+
+    def test_preexisting_error_does_not_block_restore(self) -> None:
+        other = self.model.add_feature("Fillet", "Fillet")
+        other.error = 7  # 模型原本就有出錯的特徵，EditRebuild3 一直回傳 False
+
+        def rebuild(model: fake_sw.FakeModel) -> bool:
+            bad = self.dim.SystemValue > 0.05
+            model.FeatureByName("Boss-Extrude1").error = 41 if bad else 0
+            return False
+
+        self.model.rebuild_hook = rebuild
+        self.assertIn("已改回原值", server.set_dimension("D1@Fillet1", 100))
+        self.assertIsNone(server.halted())
+        self.assertNotIn("錯誤", server.set_dimension("D1@Fillet1", 3))
+
+
+class RollbackRebuildTests(Base):
+    def test_rebuild_failure_after_rollback_stops(self) -> None:
+        self.plate()
+        self.model.FeatureManager.error_on["FeatureCut4"] = 1
+        self.model.rebuild_hook = lambda model: False  # 刪掉本次特徵後重建仍失敗
+        out = server.hole(6, [[20, 20, 10]])
+        self.assertIn("自動復原失敗", out)
+        self.assertIn("重建失敗", out)
+        self.assertIsNotNone(server.halted())
+        self.assertIn("建模已停止", server.sketch_circle(5, dimension=False))
+
+    def test_rollback_rebuilds_and_confirms(self) -> None:
+        self.plate()
+        self.model.FeatureManager.fail["FeatureCut4"] = 1
+        n = sum(1 for x in self.model.log if x == ("EditRebuild3",))
+        out = server.hole(6, [[20, 20, 10]])
+        self.assertIn("已撤回", out)
+        self.assertEqual(sum(1 for x in self.model.log if x == ("EditRebuild3",)), n + 1)
+        self.assertIsNone(server.halted())
+
+
 class SketchRecoveryTests(Base):
     def test_bad_segments_rejected_before_touching_model(self) -> None:
         before = names(self.model)
