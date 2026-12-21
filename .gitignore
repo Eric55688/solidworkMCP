@@ -2,3 +2,4 @@
 __pycache__/
 *.pyc
 ui_config.json
+tests/acceptance_report.txt
